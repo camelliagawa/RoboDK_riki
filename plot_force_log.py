@@ -5,8 +5,10 @@ force_log_*.csv から 力/モーメントの時系列グラフを生成する�
 使い方:
   python plot_force_log.py                     # 最新の force_log_*.csv を自動で開く
   python plot_force_log.py force_log_xxx.csv   # 指定ファイル
+  python plot_force_log.py force_log_xxx.csv air.csv  # 研磨ログ＋空運転（順不同）
   python plot_force_log.py --no-show           # 画面表示せず PNG 保存のみ
   python plot_force_log.py --contact 3.0       # |F|>=3N の区間を加工区間として薄く塗る
+  python plot_force_log.py --cut 110 123       # 途中の区間を削除（空運転があれば反転・退避は自動削除）
 
 出力: 同じ場所に <csvと同名>.png を保存し、画面にも表示する。
 依存: matplotlib（pip install matplotlib）。numpy 等は不要。
@@ -19,12 +21,13 @@ import sys
 import csv
 import time
 import glob
+import bisect
 import json
 import argparse
 
 # 実行中のコードの版。機能を変えたら日付.通番を上げる。起動時に端末・ウィンドウ
 # タイトル・操作パネルに表示され、「いま最新版で動いているか」を判別できるようにする。
-APP_VERSION = '2026-10-23.1'
+APP_VERSION = '2026-12-02.2'
 
 # 研磨の順番。kenma は HaR→HaL なので 'RL'（前半=右）。左先に変えたら 'LR'（--order でも指定可）。
 # 以前は「生の重力|F|が高いブロック=右」で判定していたが、零点を取る姿勢(kenma P[1])で
@@ -198,6 +201,120 @@ def crop_time(d, tmin=None, tmax=None):
         col = d[k]
         d[k] = [col[i] for i in keep]
     return len(keep)
+
+
+def cut_ranges(d, ranges):
+    """時刻 t_s が ranges [(a, b), ...] のどれかに入る行を d から破壊的に削除する。
+
+    砥石に当たっていない区間（姿勢反転・退避）をグラフと統計の両方から除くのに使う。
+    削除した行数を返す。グラフでは削除した所が空白（線が途切れる）になる。
+    """
+    if not ranges:
+        return 0
+    t = d['t_s']
+    keep = [i for i in range(len(t))
+            if not any(a <= t[i] <= b for a, b in ranges)]
+    removed = len(t) - len(keep)
+    if removed:
+        for k in d:
+            col = d[k]
+            d[k] = [col[i] for i in keep]
+    return removed
+
+
+def detect_noncontact_gaps(d, base, thr=1.5, tol=3.0, margin=0.3, min_gap=1.0):
+    """研磨ログ d（差引前の生データ）と空運転 base から、砥石に当たっていない
+    「姿勢反転の区間」と「末尾の退避区間」を探して [(a, b), ...] で返す。
+
+    姿勢反転や退避では重力の向きが速く変わり、空運転と少しでも時刻がずれると
+    差引後に山が残る。そこで各時刻の力ベクトル(fx,fy,fz)を、空運転の ±tol 秒以内の
+    どれかと比べ、一番近いものとの差を「接触らしさ」とする（時刻ずれに強い）。
+    差が thr[N] 以上の区間を接触とみなし、
+      - 反転の時刻をまたぐ「前半最後の接触の終わり〜後半最初の接触の始まり」
+      - 「最後の接触の終わり〜ログの末尾」
+    を（margin 秒ずつ内側に縮めて）返す。min_gap 秒未満の区間は返さない。
+    """
+    t, ta = d['t_s'], base['t_s']
+    if len(t) < 20 or len(ta) < 20:
+        return []
+    sg, sa, _ = detect_flip_split_air(d, base)
+    off = (sa - sg) if (sg is not None and sa is not None) else 0.0
+    gx, gy, gz = d['fx_N'], d['fy_N'], d['fz_N']
+    bx, by, bz = base['fx_N'], base['fy_N'], base['fz_N']
+    res = []
+    for i in range(len(t)):
+        c = t[i] + off
+        a = bisect.bisect_left(ta, c - tol)
+        b = bisect.bisect_right(ta, c + tol)
+        if a >= b:
+            res.append(0.0)        # 空運転に対応する時刻が無い＝判定不能→非接触扱い
+            continue
+        x, y, z = gx[i], gy[i], gz[i]
+        res.append(min((x - bx[j]) ** 2 + (y - by[j]) ** 2 + (z - bz[j]) ** 2
+                       for j in range(a, b)) ** 0.5)
+    segs = detect_segments(t, res, thr, min_dur=0.4, merge_gap=0.5)
+    if not segs:
+        return []
+    out = []
+    if sg is not None:
+        before = [sb for sa_, sb in segs if t[sb] < sg]
+        after = [sa_ for sa_, sb in segs if t[sa_] > sg]
+        straddle = any(t[sa_] <= sg <= t[sb] for sa_, sb in segs)
+        if before and after and not straddle:
+            lo, hi = t[before[-1]] + margin, t[after[0]] - margin
+            if hi - lo >= min_gap:
+                out.append((lo, hi))
+    lo, hi = t[segs[-1][1]] + margin, t[-1]
+    if hi - lo >= min_gap:
+        out.append((lo, hi))
+    return out
+
+
+def format_ranges(ranges):
+    """[(110.0, 123.2), ...] → '110.0-123.2, 222.0-235.6'（パネル表示・端末用）。"""
+    return ', '.join('%.1f-%.1f' % (a, b) for a, b in ranges)
+
+
+def parse_ranges(text):
+    """'110-123, 222-236' のような文字列を [(110.0, 123.0), ...] にする。
+    区切りは , ; 空白、範囲は - ~ 〜 のどれでも可。読めない部分は ValueError。"""
+    out = []
+    for part in re.split(r'[,;、]+', text.strip()):
+        part = part.strip()
+        if not part:
+            continue
+        m = re.match(r'^\s*([-+]?\d+(?:\.\d*)?)\s*(?:-|~|〜|\s)\s*([-+]?\d+(?:\.\d*)?)\s*$',
+                     part)
+        if not m:
+            raise ValueError('区間の書き方が読めません: %r（例: 110-123, 222-236）' % part)
+        a, b = float(m.group(1)), float(m.group(2))
+        out.append((min(a, b), max(a, b)))
+    return out
+
+
+def resolve_cuts(cut_spec, d_raw, base):
+    """cut_spec='auto' なら空運転から自動検出、リストならそのまま返す。"""
+    if cut_spec == 'auto':
+        if base and base.get('t_s'):
+            return detect_noncontact_gaps(d_raw, base)
+        return []
+    return list(cut_spec or [])
+
+
+def _with_gaps(t, y):
+    """時刻が大きく飛んでいる所（削除した区間）に NaN を挟み、線を途切れさせる。"""
+    n = len(t)
+    if n < 3:
+        return t, y
+    dts = sorted(t[i + 1] - t[i] for i in range(n - 1))
+    jump = max(1.0, 10.0 * dts[len(dts) // 2])
+    tx, yy = [t[0]], [y[0]]
+    for i in range(1, n):
+        if t[i] - t[i - 1] > jump:
+            tx.append(0.5 * (t[i] + t[i - 1]))
+            yy.append(float('nan'))
+        tx.append(t[i]); yy.append(y[i])
+    return tx, yy
 
 
 # force_log CSV に必須の列（これが揃っていないものは「関係ないCSV」とみなす）
@@ -442,7 +559,7 @@ def make_figure(d, s, title, contact=None, style=None, fig=None, split=None):
                ('fz', 'fz_N', 'color_z', 'label_fz', lwc),
                ('fmag', 'Fmag_N', 'color_mag', 'label_fmag', lwm))
     for key, col, ckey, lkey, lw in fseries:
-        (ln,) = ax1.plot(t, d[col], color=S[ckey], lw=lw,
+        (ln,) = ax1.plot(*_with_gaps(t, d[col]), color=S[ckey], lw=lw,
                          ls=S.get('ls_' + key, '-'), label=S[lkey])
         ln.set_visible(S['show_' + key])
         lines[key] = ln
@@ -471,7 +588,7 @@ def make_figure(d, s, title, contact=None, style=None, fig=None, split=None):
                ('mz', 'mz_Nm', 'color_z', 'label_mz', lwc),
                ('mmag', 'Mmag_Nm', 'color_mag', 'label_mmag', lwm))
     for key, col, ckey, lkey, lw in mseries:
-        (ln,) = ax2.plot(t, d[col], color=S[ckey], lw=lw,
+        (ln,) = ax2.plot(*_with_gaps(t, d[col]), color=S[ckey], lw=lw,
                          ls=S.get('ls_' + key, '-'), label=S[lkey])
         ln.set_visible(S['show_' + key])
         lines[key] = ln
@@ -592,6 +709,9 @@ def add_control_panel(fig, ax1, ax2, lines, leg, save_base=None, save_dpi=120):
     # 版を図の右上隅に小さく（パネルは保存PNGより後に付くので保存画像には入らない）
     fig.text(0.988, 0.989, 'ver ' + APP_VERSION, ha='right', va='center',
              fontsize=7.5, color='#9aa0a6')
+    if getattr(fig, '_dnd_filter', None) is not None:
+        fig.text(0.62, 0.989, 'Drop force_log / air CSV onto this window (both at once OK)',
+                 ha='left', va='center', fontsize=7.5, color='#9aa0a6')
 
     keep = []
     fkeys = ('fx', 'fy', 'fz', 'fmag')
@@ -730,7 +850,8 @@ def add_control_panel(fig, ax1, ax2, lines, leg, save_base=None, save_dpi=120):
 
         def _do():
             render_csv(fig, st['csv'], st['style'], st['contact'],
-                       baseline_on=not st['baseline_on'], with_panel=st['with_panel'])
+                       baseline_on=not st['baseline_on'], with_panel=st['with_panel'],
+                       air=st.get('air'), cuts=st.get('cut_spec', 'auto'))
         try:
             timer = fig.canvas.new_timer(interval=10)
 
@@ -1050,8 +1171,60 @@ def add_control_panel(fig, ax1, ax2, lines, leg, save_base=None, save_dpi=120):
     # =====================================================================
     card(0.054, 0.150)
     head(L + 0.006, 0.135, 'L/R summary')
+
+    # 削除区間（砥石に当たっていない区間）。自動検出の結果を表示し、書き換え+Enter で手動指定、
+    # 空欄+Enter で削除なし、auto で自動に戻す。統計・L/R summary も削除後の値で作り直す。
+    _cuts_now = format_ranges(pstate.get('cuts') or [])
+    tb_cut = TextBox(fig.add_axes([0.775, 0.124, 0.130, 0.022]), 'Cut [s] ',
+                     initial=_cuts_now)
+    tb_cut.text_disp.set_fontsize(8.5)
+    tb_cut.label.set_fontsize(9)
+    note(R - 0.006, 0.112, 'auto' if pstate.get('cut_spec', 'auto') == 'auto'
+         else 'manual', size=7, ha='right')
+
+    def _rerender_cuts(spec):
+        st = getattr(fig, '_plotstate', None)
+        if not st:
+            return
+
+        def _do():
+            try:
+                render_csv(fig, st['csv'], st['style'], st['contact'],
+                           baseline_on=st['baseline_on'], with_panel=st['with_panel'],
+                           air=st.get('air'), cuts=spec)
+            except Exception as e:
+                _show_drop_error(fig, str(e))
+        try:
+            timer = fig.canvas.new_timer(interval=10)
+
+            def _cb():
+                timer.stop()
+                _do()
+            timer.add_callback(_cb)
+            fig._cut_timer = timer   # GC防止
+            timer.start()
+        except Exception:
+            _do()
+
+    def on_cut(text):
+        if text.strip() == _cuts_now:
+            return                    # 変更なし（フォーカスが外れただけ等）
+        if text.strip().lower() == 'auto':
+            _rerender_cuts('auto')
+            return
+        try:
+            spec = parse_ranges(text)
+        except ValueError as e:
+            _show_drop_error(fig, str(e))
+            return
+        _rerender_cuts(spec)
+    tb_cut.on_submit(on_cut); keep.append(tb_cut)
+    b_cauto = Button(fig.add_axes([0.910, 0.124, 0.070, 0.022]), 'auto',
+                     color=BTN_C, hovercolor=BTN_HOVER)
+    b_cauto.label.set_fontsize(8.5)
+    b_cauto.on_clicked(lambda _e: _rerender_cuts('auto')); keep.append(b_cauto)
     _side_txt = getattr(fig, '_side_summary_text', None)
-    fig.text(L + 0.006, 0.122,
+    fig.text(L + 0.006, 0.108,
              _side_txt if _side_txt else '(shown in --sides / plot_sides mode)',
              fontsize=7.5 if _side_txt else 8, color=HEAD_C if _side_txt else SUB_C,
              ha='left', va='top', family='monospace' if _side_txt else None,
@@ -1078,23 +1251,39 @@ def add_control_panel(fig, ax1, ax2, lines, leg, save_base=None, save_dpi=120):
     return keep
 
 
+def _report_cuts(spec, cut_list, removed, has_air):
+    """削除区間を端末に表示する。"""
+    if cut_list:
+        print('非接触区間を削除 (%s): %s s  （%d 点。グラフ・統計とも対象外）'
+              % ('自動' if spec == 'auto' else '手動', format_ranges(cut_list), removed))
+    elif spec == 'auto' and not has_air:
+        print('（非接触区間の自動削除は空運転CSVがあるときだけ。手動なら --cut 開始 終了）')
+
+
 def _auto_title(path, s, baseline_note=''):
     """自動生成のタイトル文字列（ファイル名＋最大値＋長さ）。"""
     return '%s%s   |   max|F|=%.1fN  max|M|=%.2fN*m  (%.0fs)' % (
         os.path.basename(path), baseline_note, s['fmax'], s['mmax'], s['dur'])
 
 
-def render_csv(fig, path, style, contact, baseline_on=False, with_panel=True):
+def render_csv(fig, path, style, contact, baseline_on=False, with_panel=True, air=None,
+               cuts='auto'):
     """CSV を検証して既存の図に描き直す（ドロップ・空運転差引トグルの共通処理）。
 
     baseline_on=True かつ近くに空運転CSV(air.csv)があれば、サイド別に空運転差引してから
     描く（重力/姿勢オフセット除去）。無効なCSVは ValueError を送出（呼び出し側でダイアログ）。
+    air を与えるとそれを空運転CSVとして使う（ドロップされた air を優先するため）。
+    cuts='auto' なら砥石に当たっていない区間（姿勢反転・退避）を空運転から自動で探して削除、
+    [(a, b), ...] ならその区間を削除（手動指定）、[] なら削除しない。
     状態を fig._plotstate に保存し、ドロップ／トグルで再利用する。
     """
     d = load_and_validate(path)      # 無効なら例外
     here = os.path.dirname(os.path.abspath(__file__))
-    air = _find_air_csv([os.path.dirname(os.path.abspath(path)), here, os.getcwd(),
-                         os.path.join(here, 'samples')])
+    if air and not os.path.isfile(air):
+        air = None
+    if not air:
+        air = _find_air_csv([os.path.dirname(os.path.abspath(path)), here, os.getcwd(),
+                             os.path.join(here, 'samples')])
     note, applied = '', False
     split = detect_flip_split(d)     # 差引前の生波形で左右の境界を検出
     base = load_log(air) if air else None
@@ -1103,11 +1292,15 @@ def render_csv(fig, path, style, contact, baseline_on=False, with_panel=True):
         sg, _, _ = detect_flip_split_air(d, base)
         if sg is not None:
             split = sg
+    cut_list = resolve_cuts(cuts, d, base)     # 差引前の生データで判定
     if baseline_on and base:
         if base['t_s']:
             for ln in apply_baseline_persides(d, base):
                 print(ln)
             note, applied = ' [baseline-subtracted]', True
+    _report_cuts(cuts, cut_list, cut_ranges(d, cut_list), bool(base and base['t_s']))
+    if not d['t_s']:
+        raise ValueError('削除区間でデータが全部消えました。Cut 欄を見直してください。')
     s = summarize(d)
     title = style['title'] if style.get('title') else _auto_title(path, s, note)
     # 旧パネルのウィジェットが canvas に残したコールバック(draw_event等)を先に外す。
@@ -1120,7 +1313,8 @@ def render_csv(fig, path, style, contact, baseline_on=False, with_panel=True):
     fig._panel_widgets = []
     make_figure(d, s, title, contact=contact, style=style, fig=fig, split=split)
     fig._plotstate = dict(csv=path, style=style, contact=contact, air=air,
-                          baseline_on=applied, with_panel=with_panel)
+                          baseline_on=applied, with_panel=with_panel,
+                          cut_spec=cuts, cuts=cut_list)
     if with_panel:
         fml = fig._fml
         add_control_panel(fig, fml['ax1'], fml['ax2'], fml['lines'], fml['leg'],
@@ -1131,6 +1325,66 @@ def render_csv(fig, path, style, contact, baseline_on=False, with_panel=True):
     except Exception:
         pass
     fig.canvas.draw_idle()
+
+
+def _looks_like_air(path):
+    """ファイル名に 'air' を含めば空運転CSVとみなす（air.csv / air_1028.csv / air.csv.csv 等）。"""
+    return 'air' in os.path.basename(path).lower()
+
+
+def classify_csvs(paths):
+    """CSVパス群を (研磨ログ, 空運転) に振り分ける。該当なしは None。
+
+    1) ファイル名に 'air' を含むものを空運転、それ以外を研磨ログとする。
+    2) 名前で決まらず2つ渡された場合は、最大|F|が小さい方を空運転とみなす
+       （空運転は砥石に当てないので力が小さい）。
+    """
+    paths = [p for p in paths if p]
+    air = [p for p in paths if _looks_like_air(p)]
+    force = [p for p in paths if not _looks_like_air(p)]
+    if not force and len(air) >= 2:
+        force, air = air[:], []
+    if not air and len(force) >= 2:
+        def fmax(p):
+            try:
+                return max(load_log(p)['Fmag_N'] or [0.0])
+            except Exception:
+                return float('inf')
+        force = sorted(force, key=fmax)
+        air = [force.pop(0)]
+    return (force[0] if force else None), (air[0] if air else None)
+
+
+def handle_dropped(fig, paths, style, contact, with_panel):
+    """ドロップされたCSV群（1つ／2つ）で図を描き直す。
+
+    - 研磨ログ＋空運転を同時に → その2つで空運転差引して表示
+    - 研磨ログだけ → 前にドロップした空運転があればそれを、無ければ近くの air.csv を使う
+    - 空運転だけ → 今表示中の研磨ログにその空運転を差引して再表示
+    """
+    st = getattr(fig, '_plotstate', {})
+    force, air = classify_csvs(paths)
+    if air:
+        try:
+            load_and_validate(air)
+        except ValueError as e:
+            raise ValueError('空運転CSV: %s' % e)
+        print('空運転CSVをドロップ:', air)
+        baseline_on = True                     # 空運転を入れた＝差引したい
+    else:
+        air = st.get('air') if st.get('air_dropped') else None
+        baseline_on = st.get('baseline_on', False) or bool(air)
+    if not force:
+        force = st.get('csv')
+        if not force:
+            raise ValueError('研磨ログ(force_log_*.csv)もドロップしてください。')
+    # 研磨ログが変わらない（空運転だけ差し替え）なら手動の削除区間を引き継ぐ
+    cuts = st.get('cut_spec', 'auto') if force == st.get('csv') else 'auto'
+    render_csv(fig, force, style, contact, baseline_on=baseline_on,
+               with_panel=with_panel, air=air, cuts=cuts)
+    fig._plotstate['air_dropped'] = bool(air) and fig._plotstate.get('air') == air
+    if baseline_on and not fig._plotstate.get('baseline_on'):
+        print('（空運転CSVが見つからないため差引なしで表示）')
 
 
 def _canvas_kind(fig):
@@ -1158,7 +1412,7 @@ def _show_drop_error(fig, msg):
 
 
 def enable_drag_and_drop(fig, on_path):
-    """グラフ領域への CSV ドラッグ&ドロップを有効にする。on_path(path) を呼ぶ。
+    """グラフ領域への CSV ドラッグ&ドロップを有効にする。on_path([path, ...]) を呼ぶ。
     Qt バックエンド（Anaconda 既定）で動作。成功で True。"""
     kind = _canvas_kind(fig)
     if kind == 'qt':
@@ -1198,8 +1452,9 @@ def _install_qt_dnd(fig, on_path):
                     if md is not None and md.hasUrls():
                         urls = md.urls()
                         ev.acceptProposedAction()
-                        if urls:
-                            on_path(urls[0].toLocalFile())
+                        files = [u.toLocalFile() for u in urls if u.isLocalFile()]
+                        if files:
+                            on_path(files)
                         return True
             except Exception as e:
                 print('ドロップ処理でエラー:', e)
@@ -1209,7 +1464,8 @@ def _install_qt_dnd(fig, on_path):
     filt = _DropFilter(canvas)
     canvas.installEventFilter(filt)
     fig._dnd_filter = filt      # GC防止に参照を保持
-    print('ヒント: グラフ上に force_log_*.csv をドラッグ&ドロップすると差し替え表示します。')
+    print('ヒント: グラフ上に force_log_*.csv と空運転CSV(air*.csv)をドラッグ&ドロップすると'
+          '空運転差引したグラフを表示します（2つ同時・片方ずつ どちらでも可）。')
     return True
 
 
@@ -1548,8 +1804,9 @@ def auto_zero(d, active_thr=0.5, split=None, ref_frac=0.15):
 def main():
     ap = argparse.ArgumentParser(
         description='force_log_*.csv から力/モーメントの時系列グラフを作る')
-    ap.add_argument('csv', nargs='?',
-                    help='CSVファイル（省略時は最新の force_log_*.csv を自動選択）')
+    ap.add_argument('csv', nargs='*',
+                    help='CSVファイル（省略時は最新の force_log_*.csv を自動選択）。'
+                         '研磨ログと空運転(air*.csv)の2つを渡すと空運転差引で表示')
     ap.add_argument('--no-show', action='store_true',
                     help='画面表示せず PNG 保存のみ')
     ap.add_argument('--contact', type=float, default=None,
@@ -1582,6 +1839,11 @@ def main():
                     help='この時刻[s]の範囲だけを残してデータ自体を切り詰める（グラフも'
                          '左右統計も対象外になる）。開放端は - を渡す。'
                          '例: 末尾の退避スパイクを消す→ --trim - 254')
+    ap.add_argument('--cut', nargs=2, type=float, action='append', metavar=('MIN', 'MAX'),
+                    help='この時刻範囲[s]を削除（途中の区間も可・複数回指定可）。'
+                         '指定すると自動削除は使わない 例: --cut 107 123 --cut 222 236')
+    ap.add_argument('--no-auto-cut', action='store_true',
+                    help='砥石に当たっていない区間（姿勢反転・退避）の自動削除をしない')
     ap.add_argument('--ylim-force', nargs=2, type=float, metavar=('MIN', 'MAX'),
                     help='力[N]の縦軸範囲 例: --ylim-force -2 10')
     ap.add_argument('--ylim-moment', nargs=2, type=float, metavar=('MIN', 'MAX'),
@@ -1617,7 +1879,11 @@ def main():
           % (APP_VERSION, mtime))
     # 記録CSVが無ければ、同梱の samples/ にあるサンプルCSVで開く（動作確認・見本用）。
     sample_dir = os.path.join(here, 'samples')
-    path = (args.csv or find_latest_csv(here) or find_latest_csv(os.getcwd())
+    cli_force, cli_air = classify_csvs(args.csv)
+    if cli_air and not args.baseline and not args.raw:
+        args.baseline = cli_air
+        args.baseline_persides = True
+    path = (cli_force or find_latest_csv(here) or find_latest_csv(os.getcwd())
             or find_latest_csv(sample_dir))
     if not path or not os.path.isfile(path):
         print('CSVが見つかりません。force_log_*.csv を作ってから実行してください。')
@@ -1628,7 +1894,7 @@ def main():
 
     # 空運転CSV(air.csv)を CSVと同じフォルダ / スクリプト / cwd / samples から探す
     air_dirs = [os.path.dirname(os.path.abspath(path)), here, os.getcwd(), sample_dir]
-    air_found = _find_air_csv(air_dirs)
+    air_found = args.baseline or _find_air_csv(air_dirs)
     # 自動補正: air.csv が見つかれば既定でON（--raw で無効化。明示指定があればそれを優先）
     if (not args.raw and not args.baseline and not args.auto_zero and air_found):
         args.auto_baseline = True
@@ -1676,6 +1942,15 @@ def main():
             if sg is not None:
                 split_t = sg
 
+    # 削除区間（非接触の姿勢反転・退避）を差引前の生データで決める
+    if args.cut:
+        cut_spec = [(min(a, b), max(a, b)) for a, b in args.cut]
+    else:
+        cut_spec = [] if args.no_auto_cut else 'auto'
+    cut_base = (load_log(args.baseline)
+                if args.baseline and os.path.isfile(args.baseline) else None)
+    cut_list = resolve_cuts(cut_spec, d, cut_base)
+
     baseline_note = ''
     if args.baseline:
         if not os.path.isfile(args.baseline):
@@ -1706,6 +1981,11 @@ def main():
         print('自動ゼロ: 各サイドの重力を自分自身から推定して差し引きました。')
         print('  ⚠ 砥石から離れず押しっぱなしの側（例: HaR）は、姿勢リップルを接触力と')
         print('     誤認して過大に出ます。正確な左右比較には --baseline（空運転）を使ってください。')
+
+    _report_cuts(cut_spec, cut_list, cut_ranges(d, cut_list), bool(cut_base))
+    if not d['t_s']:
+        print('削除区間でデータが全部消えました（--cut を見直してください）。')
+        return 2
 
     s = summarize(d)
 
@@ -1798,24 +2078,23 @@ def main():
 
     # ドロップ／Baselineトグルで再利用する状態を図に保存（空運転差引の現在ON/OFF等）
     fig._plotstate = dict(csv=path, style=style, contact=shade_thr, air=air_found,
-                          baseline_on=bool(args.baseline), with_panel=args.panel)
+                          baseline_on=bool(args.baseline), with_panel=args.panel,
+                          air_dropped=bool(cli_air), cut_spec=cut_spec, cuts=cut_list)
 
     if not args.no_show:
-        if args.panel:
-            add_control_panel(fig, ax1, ax2, lines, leg,
-                              save_base=base, save_dpi=style['dpi'])
-
         # グラフ領域への CSV ドラッグ&ドロップで差し替え表示（関係ないCSVはエラー表示）。
-        # 直前の空運転差引ON/OFFはドロップ後も引き継ぐ。
+        # 研磨ログと空運転(air*.csv)を同時に落とすと空運転差引で表示。片方ずつでも可。
+        # 直前の空運転差引ON/OFFはドロップ後も引き継ぐ。パネルより先に有効化（案内表示のため）。
         def _on_drop(dropped):
             try:
-                st = getattr(fig, '_plotstate', {})
-                render_csv(fig, dropped, style, shade_thr,
-                           baseline_on=st.get('baseline_on', False),
-                           with_panel=args.panel)
+                handle_dropped(fig, dropped, style, shade_thr, args.panel)
             except Exception as e:
                 _show_drop_error(fig, str(e))
         enable_drag_and_drop(fig, _on_drop)
+
+        if args.panel:
+            add_control_panel(fig, ax1, ax2, lines, leg,
+                              save_base=base, save_dpi=style['dpi'])
 
         plt.show()
     return 0

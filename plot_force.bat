@@ -7,6 +7,10 @@ rem  saves a PNG next to it. --panel shows on-screen controls
 rem  (series show/hide, axis range, color themes).
 rem  First time only: pip install matplotlib
 rem
+rem  Drag & drop: drop force_log_*.csv and the air-run CSV
+rem  (any name containing 'air') onto the graph window - both
+rem  at once or one by one - to plot with the air-run subtracted.
+rem
 rem  Auto-updates to the latest version (git pull) before start;
 rem  still launches the current version if the pull is blocked.
 rem
