@@ -18,6 +18,10 @@ rem
 rem  To drop non-grinding peaks (retract spike at the end, entry
 rem  spike at the start), use Trim. Example:
 rem      plot_sides.bat --trim 0 254
+rem  Non-contact parts (the J6 flip in the middle and the retract
+rem  at the end) are found from air.csv and removed automatically.
+rem  To set them by hand instead: plot_sides.bat --cut 107 123
+rem  (repeatable), or edit the Cut [s] box on the panel.
 rem  Extra args (%*) are passed straight to plot_force_log.py.
 rem
 rem  NOTE: keep this file ASCII-only. Non-ASCII text (e.g.
