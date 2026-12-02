@@ -5,6 +5,7 @@ force_log_*.csv から 力/モーメントの時系列グラフを生成する�
 使い方:
   python plot_force_log.py                     # 最新の force_log_*.csv を自動で開く
   python plot_force_log.py force_log_xxx.csv   # 指定ファイル
+  python plot_force_log.py force_log_xxx.csv air.csv  # 研磨ログ＋空運転（順不同）
   python plot_force_log.py --no-show           # 画面表示せず PNG 保存のみ
   python plot_force_log.py --contact 3.0       # |F|>=3N の区間を加工区間として薄く塗る
 
@@ -24,7 +25,7 @@ import argparse
 
 # 実行中のコードの版。機能を変えたら日付.通番を上げる。起動時に端末・ウィンドウ
 # タイトル・操作パネルに表示され、「いま最新版で動いているか」を判別できるようにする。
-APP_VERSION = '2026-10-23.1'
+APP_VERSION = '2026-12-02.1'
 
 # 研磨の順番。kenma は HaR→HaL なので 'RL'（前半=右）。左先に変えたら 'LR'（--order でも指定可）。
 # 以前は「生の重力|F|が高いブロック=右」で判定していたが、零点を取る姿勢(kenma P[1])で
@@ -592,6 +593,9 @@ def add_control_panel(fig, ax1, ax2, lines, leg, save_base=None, save_dpi=120):
     # 版を図の右上隅に小さく（パネルは保存PNGより後に付くので保存画像には入らない）
     fig.text(0.988, 0.989, 'ver ' + APP_VERSION, ha='right', va='center',
              fontsize=7.5, color='#9aa0a6')
+    if getattr(fig, '_dnd_filter', None) is not None:
+        fig.text(0.62, 0.989, 'Drop force_log / air CSV onto this window (both at once OK)',
+                 ha='left', va='center', fontsize=7.5, color='#9aa0a6')
 
     keep = []
     fkeys = ('fx', 'fy', 'fz', 'fmag')
@@ -730,7 +734,8 @@ def add_control_panel(fig, ax1, ax2, lines, leg, save_base=None, save_dpi=120):
 
         def _do():
             render_csv(fig, st['csv'], st['style'], st['contact'],
-                       baseline_on=not st['baseline_on'], with_panel=st['with_panel'])
+                       baseline_on=not st['baseline_on'], with_panel=st['with_panel'],
+                       air=st.get('air'))
         try:
             timer = fig.canvas.new_timer(interval=10)
 
@@ -1084,17 +1089,21 @@ def _auto_title(path, s, baseline_note=''):
         os.path.basename(path), baseline_note, s['fmax'], s['mmax'], s['dur'])
 
 
-def render_csv(fig, path, style, contact, baseline_on=False, with_panel=True):
+def render_csv(fig, path, style, contact, baseline_on=False, with_panel=True, air=None):
     """CSV を検証して既存の図に描き直す（ドロップ・空運転差引トグルの共通処理）。
 
     baseline_on=True かつ近くに空運転CSV(air.csv)があれば、サイド別に空運転差引してから
     描く（重力/姿勢オフセット除去）。無効なCSVは ValueError を送出（呼び出し側でダイアログ）。
+    air を与えるとそれを空運転CSVとして使う（ドロップされた air を優先するため）。
     状態を fig._plotstate に保存し、ドロップ／トグルで再利用する。
     """
     d = load_and_validate(path)      # 無効なら例外
     here = os.path.dirname(os.path.abspath(__file__))
-    air = _find_air_csv([os.path.dirname(os.path.abspath(path)), here, os.getcwd(),
-                         os.path.join(here, 'samples')])
+    if air and not os.path.isfile(air):
+        air = None
+    if not air:
+        air = _find_air_csv([os.path.dirname(os.path.abspath(path)), here, os.getcwd(),
+                             os.path.join(here, 'samples')])
     note, applied = '', False
     split = detect_flip_split(d)     # 差引前の生波形で左右の境界を検出
     base = load_log(air) if air else None
@@ -1133,6 +1142,64 @@ def render_csv(fig, path, style, contact, baseline_on=False, with_panel=True):
     fig.canvas.draw_idle()
 
 
+def _looks_like_air(path):
+    """ファイル名に 'air' を含めば空運転CSVとみなす（air.csv / air_1028.csv / air.csv.csv 等）。"""
+    return 'air' in os.path.basename(path).lower()
+
+
+def classify_csvs(paths):
+    """CSVパス群を (研磨ログ, 空運転) に振り分ける。該当なしは None。
+
+    1) ファイル名に 'air' を含むものを空運転、それ以外を研磨ログとする。
+    2) 名前で決まらず2つ渡された場合は、最大|F|が小さい方を空運転とみなす
+       （空運転は砥石に当てないので力が小さい）。
+    """
+    paths = [p for p in paths if p]
+    air = [p for p in paths if _looks_like_air(p)]
+    force = [p for p in paths if not _looks_like_air(p)]
+    if not force and len(air) >= 2:
+        force, air = air[:], []
+    if not air and len(force) >= 2:
+        def fmax(p):
+            try:
+                return max(load_log(p)['Fmag_N'] or [0.0])
+            except Exception:
+                return float('inf')
+        force = sorted(force, key=fmax)
+        air = [force.pop(0)]
+    return (force[0] if force else None), (air[0] if air else None)
+
+
+def handle_dropped(fig, paths, style, contact, with_panel):
+    """ドロップされたCSV群（1つ／2つ）で図を描き直す。
+
+    - 研磨ログ＋空運転を同時に → その2つで空運転差引して表示
+    - 研磨ログだけ → 前にドロップした空運転があればそれを、無ければ近くの air.csv を使う
+    - 空運転だけ → 今表示中の研磨ログにその空運転を差引して再表示
+    """
+    st = getattr(fig, '_plotstate', {})
+    force, air = classify_csvs(paths)
+    if air:
+        try:
+            load_and_validate(air)
+        except ValueError as e:
+            raise ValueError('空運転CSV: %s' % e)
+        print('空運転CSVをドロップ:', air)
+        baseline_on = True                     # 空運転を入れた＝差引したい
+    else:
+        air = st.get('air') if st.get('air_dropped') else None
+        baseline_on = st.get('baseline_on', False) or bool(air)
+    if not force:
+        force = st.get('csv')
+        if not force:
+            raise ValueError('研磨ログ(force_log_*.csv)もドロップしてください。')
+    render_csv(fig, force, style, contact, baseline_on=baseline_on,
+               with_panel=with_panel, air=air)
+    fig._plotstate['air_dropped'] = bool(air) and fig._plotstate.get('air') == air
+    if baseline_on and not fig._plotstate.get('baseline_on'):
+        print('（空運転CSVが見つからないため差引なしで表示）')
+
+
 def _canvas_kind(fig):
     m = type(fig.canvas).__module__.lower()
     if 'qt' in m:
@@ -1158,7 +1225,7 @@ def _show_drop_error(fig, msg):
 
 
 def enable_drag_and_drop(fig, on_path):
-    """グラフ領域への CSV ドラッグ&ドロップを有効にする。on_path(path) を呼ぶ。
+    """グラフ領域への CSV ドラッグ&ドロップを有効にする。on_path([path, ...]) を呼ぶ。
     Qt バックエンド（Anaconda 既定）で動作。成功で True。"""
     kind = _canvas_kind(fig)
     if kind == 'qt':
@@ -1198,8 +1265,9 @@ def _install_qt_dnd(fig, on_path):
                     if md is not None and md.hasUrls():
                         urls = md.urls()
                         ev.acceptProposedAction()
-                        if urls:
-                            on_path(urls[0].toLocalFile())
+                        files = [u.toLocalFile() for u in urls if u.isLocalFile()]
+                        if files:
+                            on_path(files)
                         return True
             except Exception as e:
                 print('ドロップ処理でエラー:', e)
@@ -1209,7 +1277,8 @@ def _install_qt_dnd(fig, on_path):
     filt = _DropFilter(canvas)
     canvas.installEventFilter(filt)
     fig._dnd_filter = filt      # GC防止に参照を保持
-    print('ヒント: グラフ上に force_log_*.csv をドラッグ&ドロップすると差し替え表示します。')
+    print('ヒント: グラフ上に force_log_*.csv と空運転CSV(air*.csv)をドラッグ&ドロップすると'
+          '空運転差引したグラフを表示します（2つ同時・片方ずつ どちらでも可）。')
     return True
 
 
@@ -1548,8 +1617,9 @@ def auto_zero(d, active_thr=0.5, split=None, ref_frac=0.15):
 def main():
     ap = argparse.ArgumentParser(
         description='force_log_*.csv から力/モーメントの時系列グラフを作る')
-    ap.add_argument('csv', nargs='?',
-                    help='CSVファイル（省略時は最新の force_log_*.csv を自動選択）')
+    ap.add_argument('csv', nargs='*',
+                    help='CSVファイル（省略時は最新の force_log_*.csv を自動選択）。'
+                         '研磨ログと空運転(air*.csv)の2つを渡すと空運転差引で表示')
     ap.add_argument('--no-show', action='store_true',
                     help='画面表示せず PNG 保存のみ')
     ap.add_argument('--contact', type=float, default=None,
@@ -1617,7 +1687,11 @@ def main():
           % (APP_VERSION, mtime))
     # 記録CSVが無ければ、同梱の samples/ にあるサンプルCSVで開く（動作確認・見本用）。
     sample_dir = os.path.join(here, 'samples')
-    path = (args.csv or find_latest_csv(here) or find_latest_csv(os.getcwd())
+    cli_force, cli_air = classify_csvs(args.csv)
+    if cli_air and not args.baseline and not args.raw:
+        args.baseline = cli_air
+        args.baseline_persides = True
+    path = (cli_force or find_latest_csv(here) or find_latest_csv(os.getcwd())
             or find_latest_csv(sample_dir))
     if not path or not os.path.isfile(path):
         print('CSVが見つかりません。force_log_*.csv を作ってから実行してください。')
@@ -1628,7 +1702,7 @@ def main():
 
     # 空運転CSV(air.csv)を CSVと同じフォルダ / スクリプト / cwd / samples から探す
     air_dirs = [os.path.dirname(os.path.abspath(path)), here, os.getcwd(), sample_dir]
-    air_found = _find_air_csv(air_dirs)
+    air_found = args.baseline or _find_air_csv(air_dirs)
     # 自動補正: air.csv が見つかれば既定でON（--raw で無効化。明示指定があればそれを優先）
     if (not args.raw and not args.baseline and not args.auto_zero and air_found):
         args.auto_baseline = True
@@ -1798,24 +1872,23 @@ def main():
 
     # ドロップ／Baselineトグルで再利用する状態を図に保存（空運転差引の現在ON/OFF等）
     fig._plotstate = dict(csv=path, style=style, contact=shade_thr, air=air_found,
-                          baseline_on=bool(args.baseline), with_panel=args.panel)
+                          baseline_on=bool(args.baseline), with_panel=args.panel,
+                          air_dropped=bool(cli_air))
 
     if not args.no_show:
-        if args.panel:
-            add_control_panel(fig, ax1, ax2, lines, leg,
-                              save_base=base, save_dpi=style['dpi'])
-
         # グラフ領域への CSV ドラッグ&ドロップで差し替え表示（関係ないCSVはエラー表示）。
-        # 直前の空運転差引ON/OFFはドロップ後も引き継ぐ。
+        # 研磨ログと空運転(air*.csv)を同時に落とすと空運転差引で表示。片方ずつでも可。
+        # 直前の空運転差引ON/OFFはドロップ後も引き継ぐ。パネルより先に有効化（案内表示のため）。
         def _on_drop(dropped):
             try:
-                st = getattr(fig, '_plotstate', {})
-                render_csv(fig, dropped, style, shade_thr,
-                           baseline_on=st.get('baseline_on', False),
-                           with_panel=args.panel)
+                handle_dropped(fig, dropped, style, shade_thr, args.panel)
             except Exception as e:
                 _show_drop_error(fig, str(e))
         enable_drag_and_drop(fig, _on_drop)
+
+        if args.panel:
+            add_control_panel(fig, ax1, ax2, lines, leg,
+                              save_base=base, save_dpi=style['dpi'])
 
         plt.show()
     return 0
