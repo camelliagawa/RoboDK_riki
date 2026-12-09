@@ -416,13 +416,44 @@ def read_wrench(t=0.0):
 
     USE_DEMO_SIGNAL=True  : ダミー正弦波（センサ未接続でも描画テスト可）。
     USE_DEMO_SIGNAL=False : DynPickSensor から実センサ値を取得（dynpick_sensor.py）。
+
+    通信が途切れたサンプルは None を返す（例外で記録を止めない）。センサ側が読み直し・
+    ポートの開き直しを自動で行い、零点は保持したまま復帰する。呼び出し側は None を飛ばす。
     """
     if USE_DEMO_SIGNAL:
         return (8 * math.sin(t * 1.5), 4 * math.cos(t * 1.1), 6 * math.sin(t * 0.7),
                 0.10 * math.sin(t * 1.3), 0.05 * math.cos(t * 0.9), 0.08 * math.sin(t))
     if _SENSOR is None:
         raise RuntimeError('DynPick センサが初期化されていません（main() で open 済みのはず）')
-    return _SENSOR.read_wrench()
+    return _SENSOR.try_read_wrench()
+
+
+def _comm_summary(sensor):
+    """通信途切れの集計を1行の文字列にする（途切れが無ければ ''）。"""
+    if sensor is None or not sensor.errors:
+        return ''
+    return ('通信途切れ: 失敗 %d 回 / 再接続 %d 回（最後のエラー: %s）'
+            % (sensor.errors, sensor.reconnects, sensor.last_error))
+
+
+def _write_comm_log(sensor, log_path, t_start):
+    """途切れ・復帰の履歴を <ログ名>_comm.csv に保存する（途切れが無ければ作らない）。
+
+    t_s は力ログの t_s と同じ基準（記録開始からの秒）。この区間はサンプルが抜けている。
+    """
+    if sensor is None or not sensor.events or not log_path:
+        return ''
+    path = os.path.splitext(log_path)[0] + '_comm.csv'
+    try:
+        with open(path, 'w', newline='', encoding='utf-8') as f:
+            w = csv.writer(f)
+            w.writerow(['time_iso', 't_s', 'event', 'detail'])
+            for (tt, ev, detail) in sensor.events:
+                w.writerow([datetime.fromtimestamp(tt).isoformat(timespec='milliseconds'),
+                            '%.3f' % (tt - t_start), ev, detail])
+        return path
+    except Exception:
+        return ''
 
 
 def _connect_robot():
@@ -646,7 +677,14 @@ def main_headless():
     try:
         while True:
             t0 = time.time()
-            fx, fy, fz, mx, my, mz = read_wrench(t0)
+            w = read_wrench(t0)
+            if w is None:
+                # 通信途切れ中：このサンプルは飛ばして記録を続ける（センサ側が自動で再接続）
+                print('\r ⚠ センサ通信が途切れています… 自動で再接続中（%s）   '
+                      % _SENSOR.last_error, end='')
+                time.sleep(dt)
+                continue
+            fx, fy, fz, mx, my, mz = w
             ts = t0 - t_start
             if log_count % LOG_EVERY == 0:
                 logger.write(ts, (fx, fy, fz, mx, my, mz), None, True)
@@ -679,6 +717,11 @@ def main_headless():
                 print('過負荷 発報 %d 回（記録: %s）' % (monitor.events, monitor.alarm_path))
             monitor.close()
         print('\nCSV記録を保存しました（%d 行）: %s' % (logger.rows, logger.path))
+        if _comm_summary(_SENSOR):
+            print('⚠ ' + _comm_summary(_SENSOR))
+            cp = _write_comm_log(_SENSOR, logger.path, t_start)
+            if cp:
+                print('  途切れの履歴:', cp)
         if PLOT_ON_SAVE:
             print('グラフを表示します（plot_force_log.py）…')
             _launch_plot(logger.path)
@@ -751,8 +794,13 @@ def main():
                         last_move_t = t0
                     moving = raw_moving or ((t0 - last_move_t) <= MOTION_HOLD_S)
 
+                w = read_wrench(t0) if moving else None
+                if moving and w is None:
+                    # センサ通信の途切れ：このサンプルは飛ばす（センサ側が自動で再接続）
+                    time.sleep(dt)
+                    continue
                 if moving:
-                    fx, fy, fz, mx, my, mz = read_wrench(t0)
+                    fx, fy, fz, mx, my, mz = w
                     f_tool = _remap([fx, fy, fz], AXIS_MAP_FORCE)
                     m_tool = _remap([mx, my, mz], AXIS_MAP_MOMENT)
                     f_ema = _ema(f_ema, f_tool, EMA_ALPHA)
@@ -850,6 +898,7 @@ class RecorderApp:
         self.root.protocol('WM_DELETE_WINDOW', self.on_close)
 
         self.recording = False
+        self._comm_warned = False   # 通信途切れの警告を表示中か
         self.sensor = None
         self.logger = None
         self.monitor = None
@@ -1025,6 +1074,7 @@ class RecorderApp:
 
         self.buf.clear()
         self.rows = 0
+        self._comm_warned = False
         self.t_start = time.time()
         self.recording = True
         self.btn_start.config(state='disabled')
@@ -1047,13 +1097,18 @@ class RecorderApp:
             if self.monitor.events:
                 self.var_info.set('過負荷 発報 %d 回' % self.monitor.events)
             self.monitor.close()
+        comm = _comm_summary(self.sensor)
+        if comm:
+            _write_comm_log(self.sensor, self.log_path, self.t_start)
+            print('⚠ ' + comm)
         if self.sensor is not None:
             self.sensor.close()
             self.sensor = None
         self.btn_start.config(state='normal')
         self.btn_stop.config(state='disabled')
-        self.var_status.set('保存しました（%d 行）: %s'
-                            % (self.rows, os.path.basename(self.log_path)))
+        self.var_status.set('保存しました（%d 行）: %s%s'
+                            % (self.rows, os.path.basename(self.log_path),
+                               ('  ⚠ ' + comm) if comm else ''))
         if PLOT_ON_SAVE:
             _launch_plot(self.log_path)
         elif OPEN_FOLDER_ON_SAVE:
@@ -1064,11 +1119,21 @@ class RecorderApp:
             return
         t0 = time.time()
         try:
-            fx, fy, fz, mx, my, mz = read_wrench(t0)
+            w = read_wrench(t0)
         except Exception as e:
             self.var_status.set('読み取りエラー: %s' % e)
             self.on_stop()
             return
+        if w is None:
+            # 通信途切れ：記録は止めずにこのサンプルを飛ばす（センサ側が自動で再接続）
+            self.var_status.set('⚠ センサ通信が途切れています… 自動で再接続中（記録は継続）')
+            self._comm_warned = True
+            self._sample_after = self.root.after(int(1000.0 / HEADLESS_RATE), self._sample_tick)
+            return
+        if self._comm_warned:
+            self.var_status.set('計測中 — Stop で保存（%s）' % _comm_summary(self.sensor))
+            self._comm_warned = False
+        fx, fy, fz, mx, my, mz = w
         ts = t0 - self.t_start
         self.logger.write(ts, (fx, fy, fz, mx, my, mz), None, True)
         self.rows += 1
