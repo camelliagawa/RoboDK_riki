@@ -20,6 +20,8 @@ DynPick / ZEF シリーズ 6軸力覚センサ  リアルタイム読み取り�
 依存 : pyserial （pip install pyserial）。
 """
 
+import time
+
 # ---- 出荷特性データ 初期値（ZEF-6A100-4-RAD）。別センサでは書き換える ----
 # 主軸感度 [LSB/N]  : Fx, Fy, Fz
 DEFAULT_SENS_FORCE  = (64.650, 65.010, 65.860)
@@ -31,6 +33,8 @@ DEFAULT_ZERO        = (8192.0,) * 6
 # 接続の既定値
 DEFAULT_BAUDRATE = 921600   # DynPick 標準。機種により 230400 等の場合あり
 DEFAULT_TIMEOUT  = 0.1      # [s] 1 サンプルの読み取りタイムアウト
+# 通信が途切れたときにポートを開き直す最短間隔 [s]（try_read_wrench で使用）
+RECONNECT_INTERVAL_S = 0.5
 
 
 def parse_dynpick_line(line):
@@ -101,6 +105,13 @@ class DynPickSensor:
         self.sens_force = tuple(sens_force if sens_force is not None else DEFAULT_SENS_FORCE)
         self.sens_moment = tuple(sens_moment if sens_moment is not None else DEFAULT_SENS_MOMENT)
         self._ser = None
+        # 通信途切れの集計（try_read_wrench が更新する）
+        self.errors = 0          # 読み取り失敗の回数
+        self.reconnects = 0      # ポートを開き直して復帰した回数
+        self.last_error = ''
+        self.in_outage = False   # いま途切れている最中か
+        self.events = []         # (time.time(), 'lost'/'reconnected'/'recovered', 詳細)
+        self._next_reconnect = 0.0
 
     def open(self):
         import serial  # pyserial（読み取り時のみ必要）
@@ -135,6 +146,56 @@ class DynPickSensor:
         """(fx,fy,fz [N], mx,my,mz [N*m]) を返す。"""
         raw = self.read_raw()
         return raw_to_wrench(raw, self.zero, self.sens_force, self.sens_moment)
+
+    def reconnect(self):
+        """ポートを閉じて開き直す。零点(self.zero)は保持する（tare し直さない）。"""
+        self.close()
+        self.open()
+
+    def try_read_wrench(self):
+        """途切れに強い読み取り。読めれば wrench、読めなければ None を返す（例外を出さない）。
+
+        1) 失敗したらその場で1回だけ読み直す（ノイズ1行程度の一時的な乱れ）。
+        2) それも失敗したらポートを開き直す（USB の瞬断）。開き直しは
+           RECONNECT_INTERVAL_S おきに試し、それまでは None を返す。
+        零点は保持するので、復帰後の値は途切れ前と同じ基準で続く。
+        """
+        if self._ser is not None:           # ポートが開いていれば普通に読む
+            try:
+                w = self.read_wrench()
+                if self.in_outage:
+                    self.in_outage = False
+                    self.events.append((time.time(), 'recovered', ''))
+                return w
+            except Exception as e:
+                self.errors += 1
+                self.last_error = str(e)
+                if not self.in_outage:
+                    self.in_outage = True
+                    self.events.append((time.time(), 'lost', self.last_error))
+            try:
+                w = self.read_wrench()      # 一時的な乱れなら読み直しで戻る
+                self.in_outage = False
+                self.events.append((time.time(), 'recovered', 'retry'))
+                return w
+            except Exception as e:
+                self.errors += 1
+                self.last_error = str(e)
+        now = time.time()
+        if now < self._next_reconnect:
+            return None
+        self._next_reconnect = now + RECONNECT_INTERVAL_S
+        try:
+            self.reconnect()
+            w = self.read_wrench()
+        except Exception as e:
+            self.close()                    # 開き直し失敗：閉じたまま次の再試行を待つ
+            self.last_error = str(e)
+            return None
+        self.reconnects += 1
+        self.in_outage = False
+        self.events.append((time.time(), 'reconnected', ''))
+        return w
 
     def tare(self, samples=100):
         """無負荷状態でのサンプルを平均し、各軸の零点(LSB)を実測値に更新する。
