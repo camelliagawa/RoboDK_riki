@@ -35,7 +35,8 @@ import sys
 
 PROG_MAIN = 'kenma'                 # メインプログラム名
 PROGS_FIX = ('HaR', 'HaL')          # 傾き補正をかけるプログラム名（＝曲線追従プロジェクト名）
-OFFSET_DEG = {'HaR': 0.0, 'HaL': 0.0}   # 補正後にわざと残す傾き [deg]（P と同じ向き）。通常 0
+OFFSET_DEG = {'HaR': 0.0, 'HaL': 0.0}   # 面ごとにわざと残す傾き [deg]（P と同じ向き）。通常 0
+PARAM_WHEEL = 'LS_TILT_WHEEL_DEG'   # 砥石の幅方向の調整角（両面共通）を覚えておくパラメータ
 OUT_ROOT = os.path.join(os.path.expanduser('~'), 'Documents', 'RoboDK_tiltfix')
 PARAM_REPO = 'LS_TILT_FIX_DIR'      # RoboDK_riki フォルダを覚えておくステーションパラメータ
 PARAM_SAVE = 'LS_TILT_FIX_SAVE_DIR'  # 前回の LS 保存先（次回の初期位置）
@@ -236,6 +237,34 @@ def _ask_folder(RDK):
     return os.path.normpath(d)
 
 
+def _ask_wheel_deg(RDK):
+    """砥石の幅方向の調整角 [deg]（両面に同じだけ。参照系の P を両面同じだけ回すのと同じ）。キャンセルで None。"""
+    init = 0.0
+    try:
+        v = RDK.getParam(PARAM_WHEEL)
+        if v not in (None, ''):
+            init = float(v)
+    except Exception:
+        pass
+    from tkinter import simpledialog
+    root = _tk()
+    v = simpledialog.askfloat(
+        '砥石の幅方向の調整',
+        '砥石の幅方向の調整角 [°]（両面に同じだけかかります）\n'
+        '・0 ＝ RoboDK の砥石モデルどおりに平行\n'
+        '・両面とも砥石の同じ側のカドに当たるときに使います（＋と−で逆向き）\n'
+        '・前回の値が入っています',
+        parent=root, initialvalue=init, minvalue=-5.0, maxvalue=5.0)
+    root.destroy()
+    if v is None:
+        return None
+    try:
+        RDK.setParam(PARAM_WHEEL, '%.3f' % v)
+    except Exception:
+        pass
+    return v
+
+
 def _confirm_dialog(msg, on_play):
     """確認ダイアログ。［再生する］は何度でも押せる。［送信する］で True、［送信しない］/× で False。"""
     import tkinter as tk
@@ -293,6 +322,9 @@ def main():
     save_dir = _ask_folder(RDK)
     if not save_dir:
         return 0
+    wheel = _ask_wheel_deg(RDK)
+    if wheel is None:
+        return 0
 
     # 1) 曲線追従プロジェクトを更新
     for name in PROGS_FIX:
@@ -317,7 +349,7 @@ def main():
     fixed = {}
     try:
         for name in PROGS_FIX:
-            r = tf.fix_file(_find_ls(orig_dir, name), fix_dir, OFFSET_DEG.get(name, 0.0))
+            r = tf.fix_file(_find_ls(orig_dir, name), fix_dir, OFFSET_DEG.get(name, 0.0) + wheel)
             lines.append(tf.summary(r))
             fixed[name] = r['path']
     except Exception as e:
@@ -356,7 +388,7 @@ def main():
 
     # 6) 確認して送信
     ip, _port, remote_path, user, password = robot.ConnectionParams()
-    msg = (preview_note + '\n\n'.join(lines) +
+    msg = (preview_note + '砥石の幅方向の調整角: %+.2f°（両面共通）\n\n' % wheel + '\n\n'.join(lines) +
            '\n\n保存先: %s（同名のファイルは上書き。補正前の HaR/HaL は「補正前」フォルダ）\n'
            '送信するファイル: %s\n送信先: ロボット %s の %s\n\n'
            'UFRAME の X・Y・Z・W・R と包丁位置がいつもどおりか確認してください。'
