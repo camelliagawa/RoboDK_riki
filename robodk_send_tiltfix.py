@@ -7,7 +7,9 @@ RoboDK マクロ：LS 出力 → ストロークごとの傾き補正 → ロボ
   2) HaR / HaL / kenma の LS を出力（保存先は ドキュメント\\RoboDK_tiltfix\\日時\\original）
   3) HaR.LS / HaL.LS の各ストロークを、砥石の幅方向の傾きが 0 になるように補正（ls_tilt_fix.py）
      → 同じフォルダの tilt_fixed\\ に書き出す。kenma.LS はそのまま
-  4) 補正の結果（UFRAME・傾き・包丁位置）を表示して確認 →「はい」でロボットへ FTP 送信
+  4) 補正後の LS から RoboDK のプログラム「preview_tiltfix」を作って再生する（補正後の動きの確認用）
+     再生はプレビューの間に何度でもやり直せる（ツリーの preview_tiltfix をダブルクリック）
+  5) 補正の結果（UFRAME・傾き・包丁位置）を表示して確認 →「はい」でロボットへ FTP 送信
      送信先は RoboDK のロボットの接続設定（IP・リモートパス・FTP ユーザ）をそのまま使う
 
 使い方 :
@@ -24,7 +26,9 @@ RoboDK マクロ：LS 出力 → ストロークごとの傾き補正 → ロボ
 import datetime
 import ftplib
 import importlib
+import math
 import os
+import re
 import sys
 
 PROG_MAIN = 'kenma'                 # メインプログラム名
@@ -32,15 +36,101 @@ PROGS_FIX = ('HaR', 'HaL')          # 傾き補正をかけるプログラム名
 OFFSET_DEG = {'HaR': 0.0, 'HaL': 0.0}   # 補正後にわざと残す傾き [deg]（P と同じ向き）。通常 0
 OUT_ROOT = os.path.join(os.path.expanduser('~'), 'Documents', 'RoboDK_tiltfix')
 PARAM_REPO = 'LS_TILT_FIX_DIR'      # RoboDK_riki フォルダを覚えておくステーションパラメータ
+PREVIEW_PROG = 'preview_tiltfix'    # 補正後の動きを再生するプログラム名（毎回作り直す）
+PREVIEW_FRAME = 'UF9_preview_%s'    # プレビュー用の参照系（LS の UFRAME[9] をそのまま再現）
+
+JOINT_RE = re.compile(r'P\[(\d+)\]\{\s*GP1:[^}]*?J1=\s*([-\d.]+)[^}]*?J2=\s*([-\d.]+)[^}]*?J3=\s*([-\d.]+)'
+                      r'[^}]*?J4=\s*([-\d.]+)[^}]*?J5=\s*([-\d.]+)[^}]*?J6=\s*([-\d.]+)', re.S)
+CALL_RE = re.compile(r'^\s*\d+:\s*CALL\s+(\w+)', re.M)
 
 
 def _import_robodk():
     try:
-        from robolink import Robolink, ITEM_TYPE_PROGRAM, ITEM_TYPE_MACHINING, ITEM_TYPE_ROBOT, RUNMODE_MAKE_ROBOTPROG
+        from robolink import (Robolink, ITEM_TYPE_PROGRAM, ITEM_TYPE_MACHINING, ITEM_TYPE_ROBOT,
+                              RUNMODE_MAKE_ROBOTPROG, ITEM_TYPE_FRAME, ITEM_TYPE_TOOL)
+        from robodk import Mat
     except ImportError:
         from robodk.robolink import (Robolink, ITEM_TYPE_PROGRAM, ITEM_TYPE_MACHINING, ITEM_TYPE_ROBOT,
-                                     RUNMODE_MAKE_ROBOTPROG)
-    return Robolink, ITEM_TYPE_PROGRAM, ITEM_TYPE_MACHINING, ITEM_TYPE_ROBOT, RUNMODE_MAKE_ROBOTPROG
+                                     RUNMODE_MAKE_ROBOTPROG, ITEM_TYPE_FRAME, ITEM_TYPE_TOOL)
+        from robodk.robomath import Mat
+    return dict(Robolink=Robolink, PROGRAM=ITEM_TYPE_PROGRAM, MACHINING=ITEM_TYPE_MACHINING, ROBOT=ITEM_TYPE_ROBOT,
+                MAKE=RUNMODE_MAKE_ROBOTPROG, FRAME=ITEM_TYPE_FRAME, TOOL=ITEM_TYPE_TOOL, Mat=Mat)
+
+
+def _fanuc_mat(Mat, x, y, z, w, p, r):
+    """Fanuc XYZWPR（R = Rz(R)·Ry(P)·Rx(W)）→ RoboDK の Mat"""
+    a, b, c = math.radians(w), math.radians(p), math.radians(r)
+    ca, sa, cb, sb, cc, sc = math.cos(a), math.sin(a), math.cos(b), math.sin(b), math.cos(c), math.sin(c)
+    return Mat([[cc * cb, cc * sb * sa - sc * ca, cc * sb * ca + sc * sa, x],
+                [sc * cb, sc * sb * sa + cc * ca, sc * sb * ca - cc * sa, y],
+                [-sb, cb * sa, cb * ca, z],
+                [0.0, 0.0, 0.0, 1.0]])
+
+
+def _ls_joints(text):
+    pos = text.partition('/POS')[2]
+    return {int(m.group(1)): [float(m.group(i)) for i in range(2, 8)] for m in JOINT_RE.finditer(pos)}
+
+
+def _ls_utool(text):
+    head = text.partition('UTOOL[9]')[0].split('UFRAME[9]')[-1]
+    vals = dict((int(k), float(v)) for k, v in re.findall(r'PR\[9,(\d)\]=([-\d.]+)\s*;', head))
+    return [vals.get(i, 0.0) for i in range(1, 7)]
+
+
+def build_preview(RDK, K, tf, robot, ls_paths, main_ls):
+    """補正後の LS を RoboDK のプログラム PREVIEW_PROG として作る（kenma の流れどおり）。"""
+    Mat = K['Mat']
+    old = RDK.Item(PREVIEW_PROG, K['PROGRAM'])
+    if old.Valid() and old.Name() == PREVIEW_PROG:
+        old.Delete()
+    prog = RDK.AddProgram(PREVIEW_PROG, robot)
+    base = robot.Parent()
+
+    def add_sub(name):
+        path = ls_paths[name]
+        text, head, pos, moves, uf, pts = tf.read_ls(path)
+        joints = _ls_joints(text)
+        fr = RDK.Item(PREVIEW_FRAME % name, K['FRAME'])
+        if not (fr.Valid() and fr.Name() == PREVIEW_FRAME % name):
+            fr = RDK.AddFrame(PREVIEW_FRAME % name, base)
+        fr.setPose(_fanuc_mat(Mat, *[uf.get(i, 0.0) for i in range(1, 7)]))
+        prog.setPoseFrame(fr)
+        proj = RDK.Item(name, K['MACHINING'])
+        tool = proj.getLink(K['TOOL']) if proj.Valid() else None
+        if tool is not None and tool.Valid():
+            prog.setPoseTool(tool)
+        else:
+            prog.setPoseTool(_fanuc_mat(Mat, *_ls_utool(text)))
+        last_v = None
+        for kind, n, v, unit in moves:
+            if n in pts:
+                target = _fanuc_mat(Mat, *pts[n])
+            elif n in joints:
+                target = joints[n]
+            else:
+                continue
+            if kind == 'L':
+                if unit == 'mm/sec' and v != last_v:
+                    prog.setSpeed(v)
+                    last_v = v
+                prog.MoveL(target)
+            else:
+                prog.MoveJ(target)
+
+    with open(main_ls, 'rb') as f:
+        main_text = f.read().decode('latin-1')
+    main_joints = _ls_joints(main_text)
+    mn = main_text.partition('/POS')[0]
+    for line in mn.splitlines():
+        m = re.match(r'^\s*\d+:\s*J\s+P\[(\d+)\]', line)
+        if m and int(m.group(1)) in main_joints:
+            prog.MoveJ(main_joints[int(m.group(1))])
+            continue
+        c = CALL_RE.match(line)
+        if c and c.group(1) in ls_paths:
+            add_sub(c.group(1))
+    return prog
 
 
 def _tk():
@@ -119,8 +209,10 @@ def _ftp_send(ip, remote_path, user, password, files):
 
 
 def main():
-    Robolink, ITEM_TYPE_PROGRAM, ITEM_TYPE_MACHINING, ITEM_TYPE_ROBOT, RUNMODE_MAKE_ROBOTPROG = _import_robodk()
-    RDK = Robolink()
+    K = _import_robodk()
+    ITEM_TYPE_PROGRAM, ITEM_TYPE_MACHINING, ITEM_TYPE_ROBOT = K['PROGRAM'], K['MACHINING'], K['ROBOT']
+    RUNMODE_MAKE_ROBOTPROG = K['MAKE']
+    RDK = K['Robolink']()
     try:
         tf = _load_tiltfix(RDK)
     except Exception as e:
@@ -156,21 +248,35 @@ def main():
     # 3) 傾き補正
     lines = []
     send = []
+    fixed = {}
     try:
         for name in PROGS_FIX:
             r = tf.fix_file(_find_ls(orig_dir, name), fix_dir, OFFSET_DEG.get(name, 0.0))
             lines.append(tf.summary(r))
             send.append(r['path'])
+            fixed[name] = r['path']
     except Exception as e:
         _show('傾き補正して送信', '傾き補正に失敗しました：\n%s\n\n送信は行いません。' % e, error=True)
         return 1
     main_ls = _find_ls(orig_dir, PROG_MAIN)
     send.append(main_ls)       # サブプログラムを先に、メインを最後に送る
 
-    # 4) 確認して送信
     robot = progs[PROG_MAIN].getLink(ITEM_TYPE_ROBOT)
+
+    # 4) 補正後の動きを RoboDK で再生
+    preview_note = ''
+    try:
+        pv = build_preview(RDK, K, tf, robot, fixed, main_ls)
+        pv.RunProgram()
+        preview_note = ('RoboDK で「%s」（補正後の動き）を再生しています。\n'
+                        'もう一度見るときはツリーの %s をダブルクリックしてください。\n'
+                        '動きを確認してから、このダイアログで送信を決めてください。\n\n' % (PREVIEW_PROG, PREVIEW_PROG))
+    except Exception as e:
+        preview_note = '（補正後の動きのプレビューを作れませんでした：%s）\n\n' % e
+
+    # 5) 確認して送信
     ip, _port, remote_path, user, password = robot.ConnectionParams()
-    msg = ('\n\n'.join(lines) +
+    msg = (preview_note + '\n\n'.join(lines) +
            '\n\n送信するファイル: %s\n送信先: ロボット %s の %s\n保存先: %s\n\n'
            'UFRAME の X・Y・Z・W・R と包丁位置がいつもどおりか確認してください。\n送信しますか？'
            % (', '.join(os.path.basename(p) for p in send), ip, remote_path or '(既定)', os.path.join(OUT_ROOT, stamp)))
