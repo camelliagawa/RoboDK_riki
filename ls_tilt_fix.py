@@ -31,7 +31,7 @@ LS のストロークごとに「砥石の幅方向の傾き」を補正する�
     その並びから刃線の向きを求める。
   ・接触点が UF9 原点（Kenma point）にある前提（handoff §0.3「曲線点＝Kenma point」）。
 
-依存: numpy
+依存: なし（標準ライブラリのみ。RoboDK の Python からも使えるように numpy を使わない）
 """
 
 import argparse
@@ -39,8 +39,6 @@ import math
 import os
 import re
 import sys
-
-import numpy as np
 
 FAST_MM_S = 1000          # これ以上の速度の L 行は早送り（接近・後退・移動）とみなす
 WARN_DEG = 5.0            # これを超える補正角は異常として止める
@@ -56,30 +54,55 @@ UF_RE = re.compile(r'PR\[9,(\d)\]=([-\d.]+)\s*;')
 
 # ---------- 回転（Fanuc: R = Rz(R)·Ry(P)·Rx(W)）----------
 
+def _mm(a, b):
+    return [[sum(a[i][k] * b[k][j] for k in range(3)) for j in range(3)] for i in range(3)]
+
+
+def _mv(a, v):
+    return [sum(a[i][k] * v[k] for k in range(3)) for i in range(3)]
+
+
+def _t(a):
+    return [[a[j][i] for j in range(3)] for i in range(3)]
+
+
+def _sub(a, b):
+    return [a[i] - b[i] for i in range(3)]
+
+
+def _norm(v):
+    return math.sqrt(sum(x * x for x in v))
+
+
 def _rx(a):
     c, s = math.cos(a), math.sin(a)
-    return np.array([[1, 0, 0], [0, c, -s], [0, s, c]])
+    return [[1, 0, 0], [0, c, -s], [0, s, c]]
 
 
 def _ry(a):
     c, s = math.cos(a), math.sin(a)
-    return np.array([[c, 0, s], [0, 1, 0], [-s, 0, c]])
+    return [[c, 0, s], [0, 1, 0], [-s, 0, c]]
 
 
 def _rz(a):
     c, s = math.cos(a), math.sin(a)
-    return np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]])
+    return [[c, -s, 0], [s, c, 0], [0, 0, 1]]
 
 
 def wpr_to_mat(w, p, r):
-    return _rz(math.radians(r)) @ _ry(math.radians(p)) @ _rx(math.radians(w))
+    return _mm(_mm(_rz(math.radians(r)), _ry(math.radians(p))), _rx(math.radians(w)))
 
 
 def mat_to_wpr(m):
-    p = math.degrees(math.atan2(-m[2, 0], math.hypot(m[0, 0], m[1, 0])))
-    w = math.degrees(math.atan2(m[2, 1], m[2, 2]))
-    r = math.degrees(math.atan2(m[1, 0], m[0, 0]))
+    p = math.degrees(math.atan2(-m[2][0], math.hypot(m[0][0], m[1][0])))
+    w = math.degrees(math.atan2(m[2][1], m[2][2]))
+    r = math.degrees(math.atan2(m[1][0], m[0][0]))
     return w, p, r
+
+
+def tool_point(pt):
+    """LS の点 [x,y,z,w,p,r] の、ツール座標で見た UF9 原点（＝曲線点）。q = Rᵀ(−p)"""
+    return _mv(_t(wpr_to_mat(*pt[3:])), [-pt[0], -pt[1], -pt[2]])
 
 
 # ---------- LS の読み取り ----------
@@ -119,19 +142,17 @@ def stroke_angles(moves, pts, frame_p):
         if n not in pts:
             raise ValueError('刃先点 P[%d] が直交座標ではありません' % n)
     # 刃先点のツール座標（曲線点＝UF9 原点 → q = Rᵀ(−p)）
-    q = np.array([wpr_to_mat(*pts[n][3:]).T @ (-np.array(pts[n][:3])) for n in tips])
+    q = [tool_point(pts[n]) for n in tips]
     tilt = []
     for k, n in enumerate(tips):
         a, b = max(k - 1, 0), min(k + 1, len(tips) - 1)
-        t = q[b] - q[a]
-        v = wpr_to_mat(*pts[n][3:]) @ (t / np.linalg.norm(t))   # 刃線の向き（UF9）
+        v = _mv(wpr_to_mat(*pts[n][3:]), _sub(q[b], q[a]))   # 刃線の向き（UF9）
         if v[0] < 0:
-            v = -v
+            v = [-x for x in v]
         tilt.append(math.degrees(math.atan2(v[2], v[0])))     # Y 軸まわりの傾き（UF9 の X から）
-    tilt = np.array(tilt)
     # UF9 自体が Kenma に対して Ry(P) 回っているので、Kenma 基準の傾き＝tilt − P
     # 点を Ry(b) で回すと傾きは b だけ減る → b = tilt − P で Kenma 基準 0
-    per_stroke = tilt - frame_p
+    per_stroke = [x - frame_p for x in tilt]
     # 各点の角度：低速点はそのストローク、早送り点は直前のストローク（後退）／
     # 次の低速点の直前の1点（接近）は次のストローク、最初のストローク前は1本目
     idx_of = {}
@@ -174,8 +195,8 @@ def fix_file(path, out_dir, offset_deg):
             return m.group(0)
         g = _ry(math.radians(angle[n]))
         x, y, z, w, p, r = [float(m.group(i)) for i in (4, 7, 10, 13, 16, 19)]
-        pn = g @ np.array([x, y, z])
-        wn, pn_, rn = mat_to_wpr(g @ wpr_to_mat(w, p, r))
+        pn = _mv(g, [x, y, z])
+        wn, pn_, rn = mat_to_wpr(_mm(g, wpr_to_mat(w, p, r)))
         new_pts[n] = [pn[0], pn[1], pn[2], wn, pn_, rn]
         vals = new_pts[n]
         out = [m.group(1)]
@@ -192,16 +213,32 @@ def fix_file(path, out_dir, offset_deg):
     pts2 = dict(pts); pts2.update(new_pts)
     _, tilt2, _, _ = stroke_angles(moves, pts2, 0.0)
     tips = [s[-1] for s in strokes]
-    dq = max(np.linalg.norm(wpr_to_mat(*pts[n][3:]).T @ (-np.array(pts[n][:3]))
-                            - wpr_to_mat(*pts2[n][3:]).T @ (-np.array(pts2[n][:3]))) for n in tips)
-    resid = tilt2 - frame_p
+    dq = max(_norm(_sub(tool_point(pts[n]), tool_point(pts2[n]))) for n in tips)
+    q_heel, q_tip = tool_point(pts2[tips[0]]), tool_point(pts2[tips[-1]])
+    resid = [x - frame_p + offset_deg for x in tilt2]
 
     os.makedirs(out_dir, exist_ok=True)
     out_path = os.path.join(out_dir, os.path.basename(path))
     with open(out_path, 'wb') as f:
         f.write((head + '/POS' + new_pos).encode('latin-1'))
-    return dict(path=out_path, frame_p=frame_p, n=len(strokes), tilt=tilt, angle=per_stroke + offset_deg,
-                resid=resid + offset_deg, dq=dq, npts=len(new_pts))
+    return dict(path=out_path, frame_p=frame_p, uf=uf, n=len(strokes), tilt=tilt,
+                angle=[x + offset_deg for x in per_stroke], resid=resid, dq=dq, npts=len(new_pts),
+                q_heel=q_heel, q_tip=q_tip, offset=offset_deg)
+
+
+def summary(r):
+    """fix_file の結果を人が読む文にする。"""
+    t, fp, uf = r['tilt'], r['frame_p'], r['uf']
+    return '\n'.join([
+        '%s : ストローク %d 本 / 書き換えた点 %d' % (os.path.basename(r['path']), r['n'], r['npts']),
+        '  UFRAME[9] = (%s)' % ', '.join('%.3f' % uf.get(i, float('nan')) for i in range(1, 7)),
+        '  補正前の傾き（アゴ→切先）: %+.2f … %+.2f … %+.2f°（P %.3f° も含めて打ち消し）'
+        % (t[0] - fp, t[len(t) // 2] - fp, t[-1] - fp, fp),
+        '  各ストロークの回転角: %+.2f … %+.2f° / 補正後の誤差 最大 %.3f°（残した傾き %+.2f°）'
+        % (min(r['angle']), max(r['angle']), max(abs(x) for x in r['resid']), r['offset']),
+        '  包丁位置（LS 逆算 q のツールX）: アゴ %+.2f / 切先 %+.2f mm（押し込みのずれ %.4f mm）'
+        % (r['q_heel'][0], r['q_tip'][0], r['dq']),
+    ])
 
 
 def main(argv=None):
@@ -222,14 +259,8 @@ def main(argv=None):
             print('[NG] %s : %s' % (path, e))
             ok = False
             continue
-        t = r['tilt']
         print('[OK] %s → %s' % (os.path.basename(path), r['path']))
-        print('     ストローク %d 本 / 書き換えた点 %d / UFRAME の P %.3f° を打ち消し' % (r['n'], r['npts'], r['frame_p']))
-        print('     補正前の傾き（Kenma 基準, アゴ→切先）: %+.2f … %+.2f … %+.2f°'
-              % (t[0] - r['frame_p'], t[len(t) // 2] - r['frame_p'], t[-1] - r['frame_p']))
-        print('     各ストロークの回転角: %+.2f … %+.2f°' % (r['angle'].min(), r['angle'].max()))
-        print('     補正後の傾きの誤差: 最大 %.3f°（わざと残した傾き %+.2f°）/ 押し込み位置のずれ 最大 %.4f mm'
-              % (np.abs(r['resid']).max(), off, r['dq']))
+        print(summary(r))
     print('\n転送するのは tilt_fixed の HaR.LS / HaL.LS です（kenma.LS はそのまま）。')
     return 0 if ok else 1
 
