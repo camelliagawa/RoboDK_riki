@@ -240,69 +240,137 @@ def _ask_folder(RDK):
     return os.path.normpath(d)
 
 
-ADJ_FIELDS = (   # (キー, ラベル, 既定値, 最小, 最大)
-    ('ang_HaR', '右面 HaR  調整角 [°]（P 相当）', 0.0, -5.0, 5.0),
-    ('ang_HaL', '左面 HaL  調整角 [°]（P 相当）', 0.0, -5.0, 5.0),
-    ('push_HaR', '右面 HaR  アゴ側の追加押し込み [mm]（＋＝深く）', 0.0, -1.0, 1.0),
-    ('push_HaL', '左面 HaL  アゴ側の追加押し込み [mm]（＋＝深く）', 0.0, -1.0, 1.0),
-    ('push_range', 'アゴ側の追加押し込みを 0 に戻すまでの距離 [mm]', 40.0, 5.0, 150.0),
-)
-PARAM_ADJ2 = 'LS_TILT_%s'     # 上の各値を覚えておくパラメータ
+PARAM_SET = 'LS_TILT_%s'      # 設定画面の各値を覚えておくパラメータ
+PARAM_LOGDIR = 'LS_TILT_LOG_DIR'   # 前回の力のログのフォルダ
 
 
-def _ask_adjust(RDK):
-    """調整角と、アゴ側の追加押し込みを1つの画面で聞く。dict、キャンセルで None。"""
+def _parse_list(text):
+    vals = [float(x) for x in re.split(r'[,\s/]+', text.strip()) if x]
+    if not vals:
+        vals = [0.0]
+    if len(vals) > 40 or any(abs(v) > 3.0 for v in vals):
+        raise ValueError('追加押し込みは 40 個まで、各 ±3 mm まで')
+    return vals
+
+
+def _fmt_list(vals):
+    return ', '.join('%.2f' % v for v in vals)
+
+
+def _ask_adjust(RDK, tf_dir):
+    """調整角・区間ごとの追加押し込み・目標荷重を1つの画面で聞く。dict、キャンセルで None。
+    ［力のログから計算］で load_tune.py を使い、次の追加押し込みを計算して欄に入れる。"""
     import tkinter as tk
-    init = {}
-    for key, _, dflt, _, _ in ADJ_FIELDS:
-        v = None
+    from tkinter import filedialog
+
+    def getp(key, dflt):
         try:
-            v = RDK.getParam(PARAM_ADJ2 % key)
+            v = RDK.getParam(PARAM_SET % key)
             if v in (None, '') and key.startswith('ang_'):
                 v = RDK.getParam(PARAM_ADJ % key[4:])      # 旧パラメータ名から引き継ぐ
+            return dflt if v in (None, '') else str(v)
         except Exception:
-            pass
-        try:
-            init[key] = float(v) if v not in (None, '') else dflt
-        except (TypeError, ValueError):
-            init[key] = dflt
+            return dflt
 
     root = tk.Tk()
     root.title('補正の設定')
     root.attributes('-topmost', True)
-    ents, res = {}, {}
-    for i, (key, label, _, _, _) in enumerate(ADJ_FIELDS):
+    ents = {}
+    rows = (('ang_HaR', '右面 HaR  調整角 [°]（P 相当）', '0.00', 10),
+            ('ang_HaL', '左面 HaL  調整角 [°]（P 相当）', '0.00', 10),
+            ('push_HaR', '右面 HaR  追加押し込み [mm]（アゴ→切先、区間ごと）', '0', 70),
+            ('push_HaL', '左面 HaL  追加押し込み [mm]（アゴ→切先、区間ごと）', '0', 70),
+            ('target', '目標荷重 [N]（［力のログから計算］で使う）', '7.0', 10))
+    for i, (key, label, dflt, w) in enumerate(rows):
         tk.Label(root, text=label, anchor='w').grid(row=i, column=0, sticky='w', padx=8, pady=3)
-        e = tk.Entry(root, width=10, justify='right')
-        e.insert(0, '%.2f' % init[key])
-        e.grid(row=i, column=1, padx=8, pady=3)
+        e = tk.Entry(root, width=w)
+        e.insert(0, getp(key, dflt))
+        e.grid(row=i, column=1, sticky='w', padx=8, pady=3)
         ents[key] = e
     note = ('・調整角: 砥石の片方のカドに当たるときに使う（1回 0.5〜1.0° ずつ）\n'
-            '・アゴ側の追加押し込み: アゴ端で入力値、そこから「距離」離れたところで 0 になるよう\n'
-            '  最初の数ストロークだけ深くする（姿勢は変えない）。δ と違い中央・切先は変わらない\n'
-            '・前回の値が入っています')
-    tk.Label(root, text=note, justify='left', fg='#555').grid(row=len(ADJ_FIELDS), column=0, columnspan=2,
-                                                              sticky='w', padx=8, pady=6)
+            '・追加押し込み: 刃長を区間に分けた押し込みの上乗せ（＋＝深く、カンマ区切り、個数は自由。0 だけなら無し）。\n'
+            '  姿勢は変えない平行移動なので、δ・調整角で合わせた平行は崩れない\n'
+            '・［力のログから計算］: 今の設定で研いだ力のログと air.csv を選ぶと、目標荷重にそろえる次の値を欄に入れる\n'
+            '  （1回の変化は 1 mm まで。切先側はしなるので数回かかることがある）')
+    r0 = len(rows)
+    tk.Label(root, text=note, justify='left', fg='#555').grid(row=r0, column=0, columnspan=2, sticky='w', padx=8, pady=6)
+    rep = tk.Text(root, width=100, height=11, font=('MS Gothic', 9))
+    rep.grid(row=r0 + 1, column=0, columnspan=2, padx=8)
+    rep.insert('end', '（［力のログから計算］の結果がここに出ます）')
     msg = tk.Label(root, text='', fg='red')
-    msg.grid(row=len(ADJ_FIELDS) + 1, column=0, columnspan=2)
+    msg.grid(row=r0 + 2, column=0, columnspan=2)
+    res = {}
+
+    def read_vals():
+        try:
+            v = {'ang_HaR': float(ents['ang_HaR'].get()), 'ang_HaL': float(ents['ang_HaL'].get()),
+                 'push_HaR': _parse_list(ents['push_HaR'].get()), 'push_HaL': _parse_list(ents['push_HaL'].get()),
+                 'target': float(ents['target'].get())}
+        except ValueError as e:
+            msg.config(text='入力を確認してください: %s' % e)
+            return None
+        if abs(v['ang_HaR']) > 5 or abs(v['ang_HaL']) > 5:
+            msg.config(text='調整角は ±5° まで')
+            return None
+        msg.config(text='')
+        return v
+
+    def calc():
+        v = read_vals()
+        if v is None:
+            return
+        try:
+            if tf_dir not in sys.path:
+                sys.path.insert(0, tf_dir)
+            import load_tune
+        except Exception as e:
+            msg.config(text='load_tune.py が読めません（ls_tilt_fix.py と同じフォルダに置いてください）: %s' % e)
+            return
+        d0 = ''
+        try:
+            d0 = RDK.getParam(PARAM_LOGDIR) or ''
+        except Exception:
+            pass
+        log = filedialog.askopenfilename(parent=root, title='今の設定で研いだ力のログ（force_log_*.csv）',
+                                         initialdir=d0 or None, filetypes=[('CSV', '*.csv')])
+        if not log:
+            return
+        air = filedialog.askopenfilename(parent=root, title='air.csv', initialdir=os.path.dirname(log),
+                                         filetypes=[('CSV', '*.csv')])
+        if not air:
+            return
+        try:
+            RDK.setParam(PARAM_LOGDIR, os.path.dirname(log))
+        except Exception:
+            pass
+        try:
+            # 0 だけ（未使用）のときは既定の区間数で計算する
+            pr = None if v['push_HaR'] == [0.0] else v['push_HaR']
+            pl = None if v['push_HaL'] == [0.0] else v['push_HaL']
+            if pr and pl and len(pr) != len(pl):
+                raise ValueError('右面と左面の区間数が違います')
+            n = len(pr or pl or [0] * load_tune.N_SECT)
+            r = load_tune.analyze(log, air, v['target'], pr or [0.0] * n, pl or [0.0] * n)
+        except Exception as e:
+            msg.config(text='計算できませんでした: %s' % e)
+            return
+        for name in ('HaR', 'HaL'):
+            ents['push_' + name].delete(0, 'end')
+            ents['push_' + name].insert(0, _fmt_list(r['next'][name]))
+        rep.delete('1.0', 'end')
+        rep.insert('end', os.path.basename(log) + '\n' + load_tune.report(r) +
+                   '\n→ 次の追加押し込みを欄に入れました。よければ［OK］')
 
     def ok():
-        vals = {}
-        for key, label, _, lo, hi in ADJ_FIELDS:
-            try:
-                v = float(ents[key].get())
-            except ValueError:
-                msg.config(text='数値を入れてください: ' + label)
-                return
-            if not lo <= v <= hi:
-                msg.config(text='%s は %g〜%g の範囲で' % (label, lo, hi))
-                return
-            vals[key] = v
-        res.update(vals)
+        v = read_vals()
+        if v is None:
+            return
+        res.update(v)
         root.destroy()
 
     bf = tk.Frame(root)
-    bf.grid(row=len(ADJ_FIELDS) + 2, column=0, columnspan=2, pady=8)
+    bf.grid(row=r0 + 3, column=0, columnspan=2, pady=8)
+    tk.Button(bf, text='力のログから計算…', width=18, command=calc).pack(side='left', padx=10)
     tk.Button(bf, text='OK', width=12, command=ok).pack(side='left', padx=10)
     tk.Button(bf, text='キャンセル', width=12, command=root.destroy).pack(side='left', padx=10)
     root.mainloop()
@@ -310,7 +378,7 @@ def _ask_adjust(RDK):
         return None
     for key, v in res.items():
         try:
-            RDK.setParam(PARAM_ADJ2 % key, '%.3f' % v)
+            RDK.setParam(PARAM_SET % key, _fmt_list(v) if isinstance(v, list) else '%.3f' % v)
         except Exception:
             pass
     return res
@@ -360,9 +428,9 @@ def main():
     except Exception as e:
         _show('傾き補正して送信', str(e), error=True)
         return 1
-    if not hasattr(tf, 'heel_push_profile'):
-        _show('傾き補正して送信', '読み込んだ ls_tilt_fix.py が古い版です（アゴ側の追加押し込みに未対応）。\n'
-              '新しい ls_tilt_fix.py に置き換えてください:\n' + str(getattr(tf, '__file__', '')), error=True)
+    if not hasattr(tf, 'push_profile'):
+        _show('傾き補正して送信', '読み込んだ ls_tilt_fix.py が古い版です（区間ごとの追加押し込みに未対応）。\n'
+              '新しい ls_tilt_fix.py と load_tune.py に置き換えてください:\n' + str(getattr(tf, '__file__', '')), error=True)
         return 1
 
     progs = {}
@@ -377,7 +445,7 @@ def main():
     save_dir = _ask_folder(RDK)
     if not save_dir:
         return 0
-    adj = _ask_adjust(RDK)
+    adj = _ask_adjust(RDK, os.path.dirname(os.path.abspath(tf.__file__)))
     if adj is None:
         return 0
 
@@ -405,7 +473,7 @@ def main():
     try:
         for name in PROGS_FIX:
             r = tf.fix_file(_find_ls(orig_dir, name), fix_dir, OFFSET_DEG.get(name, 0.0) + adj['ang_' + name],
-                            adj['push_' + name], adj['push_range'])
+                            adj['push_' + name])
             lines.append(tf.summary(r))
             fixed[name] = r['path']
     except Exception as e:
@@ -445,7 +513,7 @@ def main():
     # 6) 確認して送信
     ip, _port, remote_path, user, password = robot.ConnectionParams()
     msg = (preview_note + '調整角（P 相当）: 右面 HaR %+.2f° / 左面 HaL %+.2f°\n' % (adj['ang_HaR'], adj['ang_HaL']) +
-           'アゴ側の追加押し込み: 右面 %+.2f / 左面 %+.2f mm（%.0f mm で 0）\n\n' % (adj['push_HaR'], adj['push_HaL'], adj['push_range']) + '\n\n'.join(lines) +
+           '追加押し込み [mm]（アゴ→切先）\n  右面: %s\n  左面: %s\n\n' % (_fmt_list(adj['push_HaR']), _fmt_list(adj['push_HaL'])) + '\n\n'.join(lines) +
            '\n\n保存先: %s（同名のファイルは上書き。補正前の HaR/HaL は「補正前」フォルダ）\n'
            '送信するファイル: %s\n送信先: ロボット %s の %s\n\n'
            'UFRAME の X・Y・Z・W・R と包丁位置がいつもどおりか確認してください。'

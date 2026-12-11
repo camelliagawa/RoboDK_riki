@@ -194,25 +194,42 @@ def _point_stroke(moves, strokes):
     return out
 
 
-def heel_push_profile(pts, strokes, push_mm, range_mm):
-    """ストロークごとの追加押し込み [mm]。アゴ端（1本目）で push_mm、刃長方向に range_mm 離れたところで 0（直線）。"""
+def push_profile(pts, strokes, push):
+    """ストロークごとの追加押し込み [mm]（＋＝深く）。
+    push は刃長を n 等分した区間の中心（(i+0.5)/n）での値（アゴ→切先）で、間は直線、外側は端の値のまま。
+    位置は刃先点の刃長方向の距離（1本目＝0、最後＝1）。荷重の n 区間（時間で n 等分）と対応させる。"""
     tips = [s[-1] for s in strokes]
+    if not push or not any(push):
+        return [0.0] * len(tips)
+    n = len(push)
+    if n == 1:
+        return [push[0]] * len(tips)
+    fr = [(i + 0.5) / n for i in range(n)]
     q0 = tool_point(pts[tips[0]])
+    dist = [_norm(_sub(tool_point(pts[k]), q0)) for k in tips]
+    L = max(dist) or 1.0
     out = []
-    for n in tips:
-        d = _norm(_sub(tool_point(pts[n]), q0))
-        out.append(push_mm * max(0.0, 1.0 - d / range_mm) if (push_mm and range_mm > 0) else 0.0)
+    for d in dist:
+        f = d / L
+        if f <= fr[0]:
+            out.append(push[0]); continue
+        if f >= fr[-1]:
+            out.append(push[-1]); continue
+        i = min(int((f - fr[0]) * n), n - 2)
+        u = (f - fr[i]) / (fr[i + 1] - fr[i])
+        out.append(push[i] * (1 - u) + push[i + 1] * u)
     return out
 
 
-def fix_file(path, out_dir, offset_deg, heel_push_mm=0.0, heel_range_mm=40.0):
-    """heel_push_mm: アゴ側だけ追加で深くする量 [mm]（＋＝深く）。heel_range_mm の範囲で直線に 0 へ減らす。
-    押し込み方向は UF9 の −Z（2026-12-11、δ を深くした LS の差分で確認）。"""
+def fix_file(path, out_dir, offset_deg, push5=None):
+    """push5: 刃長を n 等分した区間の中心での追加押し込み [mm]（＋＝深く。アゴ→切先、個数は自由）。None/全0 で変更なし。
+    押し込みは姿勢を変えない平行移動で、向きは UF9 の −Z（2026-12-11、δ を深くした LS の差分で確認）。"""
     text, head, pos, moves, uf, pts = read_ls(path)
     frame_p = uf.get(5, 0.0)
     angle, tilt, per_stroke, strokes = stroke_angles(moves, pts, frame_p)
     angle = {n: a + offset_deg for n, a in angle.items()}
-    push = heel_push_profile(pts, strokes, heel_push_mm, heel_range_mm)
+    push5 = list(push5) if push5 else [0.0]
+    push = push_profile(pts, strokes, push5)
     kof = _point_stroke(moves, strokes)
     dz = {n: -push[k] for n, k in kof.items()}
     if max(abs(a) for a in angle.values()) > WARN_DEG:
@@ -263,8 +280,7 @@ def fix_file(path, out_dir, offset_deg, heel_push_mm=0.0, heel_range_mm=40.0):
         f.write((head + '/POS' + new_pos).encode('latin-1'))
     return dict(path=out_path, frame_p=frame_p, uf=uf, n=len(strokes), tilt=tilt,
                 angle=[x + offset_deg for x in per_stroke], resid=resid, dq=dq, npts=len(new_pts),
-                q_heel=q_heel, q_tip=q_tip, offset=offset_deg, push=push,
-                heel_push=heel_push_mm, heel_range=heel_range_mm)
+                q_heel=q_heel, q_tip=q_tip, offset=offset_deg, push=push, push5=push5)
 
 
 def summary(r):
@@ -280,10 +296,8 @@ def summary(r):
         '  包丁位置（LS 逆算 q のツールX）: アゴ %+.2f / 切先 %+.2f mm（押し込みのずれ %.4f mm）'
         % (r['q_heel'][0], r['q_tip'][0], r['dq']),
     ] + ([
-        '  アゴ側の追加押し込み: アゴ端 %+.2f mm → %.0f mm で 0（%d 本: %s）'
-        % (r['heel_push'], r['heel_range'], sum(1 for x in r['push'] if x > 0),
-           ' / '.join('%.2f' % x for x in r['push'] if x > 0)),
-    ] if r.get('heel_push') else []))
+        '  追加押し込み（アゴ→切先 %d 区間）: %s mm' % (len(r['push5']), ' / '.join('%+.2f' % x for x in r['push5'])),
+    ] if any(r.get('push5') or []) else []))
 
 
 def main(argv=None):
@@ -292,9 +306,9 @@ def main(argv=None):
     ap.add_argument('--out', default=None, help='出力フォルダ（既定: 入力と同じフォルダの tilt_fixed）')
     ap.add_argument('--offset-r', type=float, default=0.0, help='右面に残す傾き [deg]（P と同じ向き）')
     ap.add_argument('--offset-l', type=float, default=0.0, help='左面に残す傾き [deg]（P と同じ向き）')
-    ap.add_argument('--heel-push-r', type=float, default=0.0, help='右面 アゴ側の追加押し込み [mm]（＋＝深く）')
-    ap.add_argument('--heel-push-l', type=float, default=0.0, help='左面 アゴ側の追加押し込み [mm]（＋＝深く）')
-    ap.add_argument('--heel-range', type=float, default=40.0, help='追加押し込みを 0 に減らすまでの刃長方向の距離 [mm]')
+    ap.add_argument('--push-r', type=float, nargs='+', default=None, metavar='MM',
+                    help='右面 追加押し込み（刃長を n 等分した区間ごと、アゴ→切先）[mm]（＋＝深く）')
+    ap.add_argument('--push-l', type=float, nargs='+', default=None, metavar='MM', help='左面 同上')
     a = ap.parse_args(argv)
     ok = True
     for path in a.ls:
@@ -302,8 +316,8 @@ def main(argv=None):
         off = a.offset_l if 'HAL' in name else a.offset_r if 'HAR' in name else 0.0
         out_dir = a.out or os.path.join(os.path.dirname(os.path.abspath(path)), 'tilt_fixed')
         try:
-            hp = a.heel_push_l if 'HAL' in name else a.heel_push_r if 'HAR' in name else 0.0
-            r = fix_file(path, out_dir, off, hp, a.heel_range)
+            p5 = a.push_l if 'HAL' in name else a.push_r if 'HAR' in name else None
+            r = fix_file(path, out_dir, off, p5)
         except Exception as e:      # noqa: BLE001  1ファイルの失敗で他を止めない
             print('[NG] %s : %s' % (path, e))
             ok = False
