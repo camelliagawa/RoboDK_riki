@@ -23,6 +23,19 @@ import struct
 from collections import deque
 from datetime import datetime
 
+# 実行中のコードの版。機能を変えたら日付.通番を上げる。起動時に端末と記録パネルの
+# ウィンドウタイトルに表示され、「いま最新版で動いているか」を判別できるようにする。
+APP_VERSION = '2026-12-11.1'
+
+
+def version_line():
+    """端末に出す版の行（この .py の更新日時つき。git pull で入れ替わったかが分かる）。"""
+    try:
+        mtime = time.strftime('%Y-%m-%d %H:%M', time.localtime(os.path.getmtime(__file__)))
+    except OSError:
+        mtime = '?'
+    return 'force_moment_overlay.py  version %s  （このファイル更新: %s）' % (APP_VERSION, mtime)
+
 # RoboDK のボタンから起動しても隣の dynpick_sensor.py を読めるよう、
 # このファイルのあるフォルダを常に import パスへ追加する。
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -894,7 +907,7 @@ class RecorderApp:
     def __init__(self, tk, ttk):
         self.tk = tk
         self.root = tk.Tk()
-        self.root.title('Force Recorder（DynPick 記録パネル）')
+        self.root.title('Force Recorder（DynPick 記録パネル）  ver %s' % APP_VERSION)
         self.root.protocol('WM_DELETE_WINDOW', self.on_close)
 
         self.recording = False
@@ -1202,6 +1215,7 @@ def main_panel():
     except Exception as e:
         print('記録パネルを開けないため、従来の自動記録で起動します:', e)
         return main_headless()
+    print(version_line())
     print('記録パネルを起動しました。Start を押すと計測を開始します。')
     app.run()
 
