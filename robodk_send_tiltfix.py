@@ -36,7 +36,12 @@ import sys
 PROG_MAIN = 'kenma'                 # メインプログラム名
 PROGS_FIX = ('HaR', 'HaL')          # 傾き補正をかけるプログラム名（＝曲線追従プロジェクト名）
 OFFSET_DEG = {'HaR': 0.0, 'HaL': 0.0}   # 面ごとにわざと残す傾き [deg]（P と同じ向き）。通常 0
-PARAM_WHEEL = 'LS_TILT_WHEEL_DEG'   # 砥石の幅方向の調整角（両面共通）を覚えておくパラメータ
+PARAM_WHEEL = 'LS_TILT_WHEEL_DEG2'  # 砥石の幅方向の調整角を覚えておくパラメータ
+# 調整角を各面の P 相当に換算する符号。実測で「P＋ は両面とも当たりが包丁の切先側へ寄る」。
+# 右面と左面では包丁の向きが砥石に対して逆なので、砥石の同じカドから離すには符号を逆にする。
+# 調整角＋ ＝ 右面は包丁のアゴ側へ、左面は包丁の切先側へ当たりを寄せる
+# （＝右面で刃先側のカド／左面でアゴ側のカドに当たる、いまの片当たりを減らす向き）。
+WHEEL_SIGN = {'HaR': -1.0, 'HaL': +1.0}
 OUT_ROOT = os.path.join(os.path.expanduser('~'), 'Documents', 'RoboDK_tiltfix')
 PARAM_REPO = 'LS_TILT_FIX_DIR'      # RoboDK_riki フォルダを覚えておくステーションパラメータ
 PARAM_SAVE = 'LS_TILT_FIX_SAVE_DIR'  # 前回の LS 保存先（次回の初期位置）
@@ -238,7 +243,7 @@ def _ask_folder(RDK):
 
 
 def _ask_wheel_deg(RDK):
-    """砥石の幅方向の調整角 [deg]（両面に同じだけ。参照系の P を両面同じだけ回すのと同じ）。キャンセルで None。"""
+    """砥石の幅方向の調整角 [deg]。右面は −、左面は ＋ の P として効く（WHEEL_SIGN）。キャンセルで None。"""
     init = 0.0
     try:
         v = RDK.getParam(PARAM_WHEEL)
@@ -250,10 +255,11 @@ def _ask_wheel_deg(RDK):
     root = _tk()
     v = simpledialog.askfloat(
         '砥石の幅方向の調整',
-        '砥石の幅方向の調整角 [°]（両面に同じだけかかります）\n'
-        '・0 ＝ RoboDK の砥石モデルどおりに平行\n'
-        '・両面とも砥石の同じ側のカドに当たるときに使います（＋と−で逆向き）\n'
-        '・前回の値が入っています',
+        '砥石の幅方向の調整角 [°]（砥石の同じカドに当たるときに使います）\n'
+        '・0 ＝ RoboDK のモデルどおりに平行\n'
+        '・＋ ＝ 右面は包丁のアゴ側へ、左面は包丁の切先側へ当たりを寄せる\n'
+        '  （右面で刃先側のカド／左面でアゴ側のカドに当たるときは ＋）\n'
+        '・まず 0.5〜1.0 程度から。前回の値が入っています',
         parent=root, initialvalue=init, minvalue=-5.0, maxvalue=5.0)
     root.destroy()
     if v is None:
@@ -349,7 +355,7 @@ def main():
     fixed = {}
     try:
         for name in PROGS_FIX:
-            r = tf.fix_file(_find_ls(orig_dir, name), fix_dir, OFFSET_DEG.get(name, 0.0) + wheel)
+            r = tf.fix_file(_find_ls(orig_dir, name), fix_dir, OFFSET_DEG.get(name, 0.0) + WHEEL_SIGN[name] * wheel)
             lines.append(tf.summary(r))
             fixed[name] = r['path']
     except Exception as e:
@@ -388,7 +394,7 @@ def main():
 
     # 6) 確認して送信
     ip, _port, remote_path, user, password = robot.ConnectionParams()
-    msg = (preview_note + '砥石の幅方向の調整角: %+.2f°（両面共通）\n\n' % wheel + '\n\n'.join(lines) +
+    msg = (preview_note + '砥石の幅方向の調整角: %+.2f°（右面 P 相当 %+.2f° / 左面 %+.2f°）\n\n' % (wheel, WHEEL_SIGN['HaR'] * wheel, WHEEL_SIGN['HaL'] * wheel) + '\n\n'.join(lines) +
            '\n\n保存先: %s（同名のファイルは上書き。補正前の HaR/HaL は「補正前」フォルダ）\n'
            '送信するファイル: %s\n送信先: ロボット %s の %s\n\n'
            'UFRAME の X・Y・Z・W・R と包丁位置がいつもどおりか確認してください。'
