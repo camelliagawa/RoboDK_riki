@@ -27,7 +27,7 @@ import argparse
 
 # 実行中のコードの版。機能を変えたら日付.通番を上げる。起動時に端末・ウィンドウ
 # タイトル・操作パネルに表示され、「いま最新版で動いているか」を判別できるようにする。
-APP_VERSION = '2026-12-11.1'
+APP_VERSION = '2026-12-11.2'
 
 # 研磨の順番。kenma は HaR→HaL なので 'RL'（前半=右）。左先に変えたら 'LR'（--order でも指定可）。
 # 以前は「生の重力|F|が高いブロック=右」で判定していたが、零点を取る姿勢(kenma P[1])で
@@ -279,6 +279,15 @@ def detect_noncontact_gaps(d, base, thr=1.5, tol=3.0, margin=0.3, min_gap=1.0):
             lo, hi = t[before[-1]] + margin, t[after[0]] - margin
             if hi - lo >= min_gap:
                 out.append((lo, hi))
+        # 片面がまるごと非接触のときは、その面を消さずに残して警告する。
+        # （以前は「最後の接触〜末尾」の退避削除が反転をまたぎ、後半の面ごと消えていた）
+        names = ('右 HaR', '左 HaL') if SIDE_ORDER == 'RL' else ('左 HaL', '右 HaR')
+        for has, k in ((before or straddle, 0), (after or straddle, 1)):
+            if not has:
+                print('⚠ %s（反転の%s）は空運転との差が %.1f N 未満で、ほぼ砥石に当たっていません。'
+                      'この面は自動削除せず表示します。' % (names[k], '前' if k == 0 else '後', thr))
+        if not (after or straddle):
+            return out     # 末尾の退避削除が反転をまたいで後半の面を消さないように
     lo, hi = t[segs[-1][1]] + margin, t[-1]
     if hi - lo >= min_gap:
         out.append((lo, hi))
