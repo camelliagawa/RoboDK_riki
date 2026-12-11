@@ -13,5 +13,10 @@ rem   - Press [Stop] to save the CSV; --plot then opens the graph.
 rem  Needs matplotlib for the live graph / --plot (pip install matplotlib).
 rem  Keep this .bat in the repo folder (next to
 rem  force_moment_overlay.py); put its shortcut on the Desktop.
+rem
+rem  This launcher auto-updates to the latest version (git pull)
+rem  before starting. If git / network / local changes block the
+rem  pull, it still launches the current version.
+rem  NOTE: keep this file ASCII-only.
 rem ============================================================
-powershell -NoExit -ExecutionPolicy Bypass -Command "Set-Location -LiteralPath '%~dp0'; python force_moment_overlay.py --no-robodk --log --panel --plot"
+powershell -NoExit -ExecutionPolicy Bypass -Command "Set-Location -LiteralPath '%~dp0'; $env:GIT_TERMINAL_PROMPT=0; Write-Host 'Updating to latest (git pull)...'; git pull; python force_moment_overlay.py --no-robodk --log --panel --plot"
