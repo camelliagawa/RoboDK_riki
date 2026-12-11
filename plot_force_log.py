@@ -27,7 +27,7 @@ import argparse
 
 # 実行中のコードの版。機能を変えたら日付.通番を上げる。起動時に端末・ウィンドウ
 # タイトル・操作パネルに表示され、「いま最新版で動いているか」を判別できるようにする。
-APP_VERSION = '2026-12-02.2'
+APP_VERSION = '2026-12-11.1'
 
 # 研磨の順番。kenma は HaR→HaL なので 'RL'（前半=右）。左先に変えたら 'LR'（--order でも指定可）。
 # 以前は「生の重力|F|が高いブロック=右」で判定していたが、零点を取る姿勢(kenma P[1])で
@@ -242,16 +242,31 @@ def detect_noncontact_gaps(d, base, thr=1.5, tol=3.0, margin=0.3, min_gap=1.0):
     gx, gy, gz = d['fx_N'], d['fy_N'], d['fz_N']
     bx, by, bz = base['fx_N'], base['fy_N'], base['fz_N']
     res = []
+    n_out = 0
     for i in range(len(t)):
         c = t[i] + off
         a = bisect.bisect_left(ta, c - tol)
         b = bisect.bisect_right(ta, c + tol)
         if a >= b:
-            res.append(0.0)        # 空運転に対応する時刻が無い＝判定不能→非接触扱い
+            # 空運転に対応する時刻が無い＝判定不能 → 削除しない（接触扱いで残す）。
+            # 以前は非接触扱いにしていたため、空運転より長い研磨ログ（包丁・LS を
+            # 変えたのに air を撮り直していない等）では後半が丸ごと消えていた。
+            res.append(float('inf'))
+            n_out += 1
             continue
         x, y, z = gx[i], gy[i], gz[i]
         res.append(min((x - bx[j]) ** 2 + (y - by[j]) ** 2 + (z - bz[j]) ** 2
                        for j in range(a, b)) ** 0.5)
+    if n_out:
+        lo_x = t[0] + off < ta[0] - tol
+        hi_x = t[-1] + off > ta[-1] + tol
+        where = '・'.join(w for w, f in (('先頭', lo_x), ('末尾', hi_x)) if f) or '一部'
+        print('⚠ 研磨ログの%sが空運転(air.csv)の範囲外です（約 %.1f 秒ぶん）。'
+              'この部分は自動削除せず表示します。'
+              % (where, n_out * (t[-1] - t[0]) / max(1, len(t) - 1)))
+        print('  研磨ログ %.1f 秒 / 空運転 %.1f 秒。包丁や LS を変えたら、'
+              '包丁付き・今の LS で air.csv を撮り直してください（重力の差引もずれます）。'
+              % (t[-1] - t[0], ta[-1] - ta[0]))
     segs = detect_segments(t, res, thr, min_dur=0.4, merge_gap=0.5)
     if not segs:
         return []
