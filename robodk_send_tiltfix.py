@@ -3,13 +3,14 @@
 RoboDK マクロ：LS 出力 → ストロークごとの傾き補正 → ロボットへ FTP 送信 を1回で行う
 
 いつもの「kenma を右クリック →［プログラムをロボットに送る］」の代わりに、これを実行する。
+  0) LS の保存先フォルダを聞く（毎回。初期位置は前回の保存先）
   1) HaR / HaL の曲線追従プロジェクトを更新（パス再計算）
-  2) HaR / HaL / kenma の LS を出力（保存先は ドキュメント\\RoboDK_tiltfix\\日時\\original）
+  2) HaR / HaL / kenma の LS を出力（作業用：ドキュメント\\RoboDK_tiltfix\\日時\\）
   3) HaR.LS / HaL.LS の各ストロークを、砥石の幅方向の傾きが 0 になるように補正（ls_tilt_fix.py）
-     → 同じフォルダの tilt_fixed\\ に書き出す。kenma.LS はそのまま
-  4) 補正後の LS から RoboDK のプログラム「preview_tiltfix」を作って再生する（補正後の動きの確認用）
-     再生はプレビューの間に何度でもやり直せる（ツリーの preview_tiltfix をダブルクリック）
-  5) 補正の結果（UFRAME・傾き・包丁位置）を表示して確認 →「はい」でロボットへ FTP 送信
+     → 選んだフォルダに 補正済み HaR.LS / HaL.LS と kenma.LS を保存（補正前は「補正前」フォルダ）
+  4) 補正後の LS から RoboDK のプログラム「preview_tiltfix」を作る（自動では再生しない）
+  5) 確認ダイアログ：補正の結果（UFRAME・傾き・包丁位置）を表示
+     ［▶ RoboDK で再生する］で補正後の動きを何度でも再生 →［ロボットへ送信する］で FTP 送信
      送信先は RoboDK のロボットの接続設定（IP・リモートパス・FTP ユーザ）をそのまま使う
 
 使い方 :
@@ -20,7 +21,7 @@ RoboDK マクロ：LS 出力 → ストロークごとの傾き補正 → ロボ
 注意 :
   ・ティーチペンダントで HaR / HaL / kenma を選択中だと上書きできないことがある。
     送信に失敗したら、TP で別のプログラムを選んでから再実行する
-  ・「いいえ」を選ぶと送信しない（出力した LS はフォルダに残る）
+  ・［送信しない］を押すと送信しない（LS は選んだフォルダに保存済み）
 """
 
 import datetime
@@ -29,6 +30,7 @@ import importlib
 import math
 import os
 import re
+import shutil
 import sys
 
 PROG_MAIN = 'kenma'                 # メインプログラム名
@@ -36,6 +38,7 @@ PROGS_FIX = ('HaR', 'HaL')          # 傾き補正をかけるプログラム名
 OFFSET_DEG = {'HaR': 0.0, 'HaL': 0.0}   # 補正後にわざと残す傾き [deg]（P と同じ向き）。通常 0
 OUT_ROOT = os.path.join(os.path.expanduser('~'), 'Documents', 'RoboDK_tiltfix')
 PARAM_REPO = 'LS_TILT_FIX_DIR'      # RoboDK_riki フォルダを覚えておくステーションパラメータ
+PARAM_SAVE = 'LS_TILT_FIX_SAVE_DIR'  # 前回の LS 保存先（次回の初期位置）
 PREVIEW_PROG = 'preview_tiltfix'    # 補正後の動きを再生するプログラム名（毎回作り直す）
 PREVIEW_FRAME = 'UF9_preview_%s'    # プレビュー用の参照系（LS の UFRAME[9] をそのまま再現）
 
@@ -208,6 +211,65 @@ def _ftp_send(ip, remote_path, user, password, files):
             ftp.close()
 
 
+def _ask_folder(RDK):
+    """LS の保存先フォルダを毎回聞く。初期位置は前回の保存先（無ければステーションのフォルダ）。"""
+    init = ''
+    for key in (PARAM_SAVE, 'PATH_OPENSTATION'):
+        try:
+            v = RDK.getParam(key)
+            if v and os.path.isdir(str(v)):
+                init = str(v)
+                break
+        except Exception:
+            pass
+    from tkinter import filedialog
+    root = _tk()
+    d = filedialog.askdirectory(parent=root, initialdir=init or None,
+                                title='LS（HaR / HaL / kenma）の保存先フォルダを選んでください')
+    root.destroy()
+    if not d:
+        return None
+    try:
+        RDK.setParam(PARAM_SAVE, d)
+    except Exception:
+        pass
+    return os.path.normpath(d)
+
+
+def _confirm_dialog(msg, on_play):
+    """確認ダイアログ。［再生する］は何度でも押せる。［送信する］で True、［送信しない］/× で False。"""
+    import tkinter as tk
+    res = {'send': False}
+    root = tk.Tk()
+    root.title('傾き補正して送信')
+    root.attributes('-topmost', True)
+    txt = tk.Text(root, width=92, height=min(34, msg.count('\n') + 2), wrap='word')
+    txt.insert('1.0', msg)
+    txt.config(state='disabled')
+    txt.pack(padx=10, pady=(10, 4))
+    status = tk.Label(root, text='', fg='#0050A0')
+    status.pack(anchor='w', padx=10)
+    bar = tk.Frame(root)
+    bar.pack(pady=10)
+
+    def play():
+        try:
+            on_play()
+            status.config(text='RoboDK で再生を始めました（何度でも押せます）', fg='#0050A0')
+        except Exception as e:      # noqa: BLE001
+            status.config(text='再生できませんでした：%s' % e, fg='red')
+
+    def send():
+        res['send'] = True
+        root.destroy()
+
+    tk.Button(bar, text='▶ RoboDK で再生する', width=20, command=play).pack(side='left', padx=6)
+    tk.Button(bar, text='ロボットへ送信する', width=18, command=send).pack(side='left', padx=6)
+    tk.Button(bar, text='送信しない', width=12, command=root.destroy).pack(side='left', padx=6)
+    root.mainloop()
+    return res['send']
+
+
 def main():
     K = _import_robodk()
     ITEM_TYPE_PROGRAM, ITEM_TYPE_MACHINING, ITEM_TYPE_ROBOT = K['PROGRAM'], K['MACHINING'], K['ROBOT']
@@ -227,16 +289,21 @@ def main():
             return 1
         progs[name] = it
 
+    # 0) 保存先を聞く
+    save_dir = _ask_folder(RDK)
+    if not save_dir:
+        return 0
+
     # 1) 曲線追従プロジェクトを更新
     for name in PROGS_FIX:
         proj = RDK.Item(name, ITEM_TYPE_MACHINING)
         if proj.Valid():
             proj.Update()
 
-    # 2) LS 出力
-    stamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
-    orig_dir = os.path.join(OUT_ROOT, stamp, 'original')
-    fix_dir = os.path.join(OUT_ROOT, stamp, 'tilt_fixed')
+    # 2) LS 出力（作業用フォルダへ）
+    work = os.path.join(OUT_ROOT, datetime.datetime.now().strftime('%Y%m%d_%H%M%S'))
+    orig_dir = os.path.join(work, 'original')
+    fix_dir = os.path.join(work, 'tilt_fixed')
     os.makedirs(orig_dir, exist_ok=True)
     for name in PROGS_FIX + (PROG_MAIN,):
         # 区切りは「/」で渡す（末尾が「\」だとポストプロセッサの生成コードが壊れる：2026-12-11 の不具合）
@@ -247,42 +314,56 @@ def main():
 
     # 3) 傾き補正
     lines = []
-    send = []
     fixed = {}
     try:
         for name in PROGS_FIX:
             r = tf.fix_file(_find_ls(orig_dir, name), fix_dir, OFFSET_DEG.get(name, 0.0))
             lines.append(tf.summary(r))
-            send.append(r['path'])
             fixed[name] = r['path']
     except Exception as e:
         _show('傾き補正して送信', '傾き補正に失敗しました：\n%s\n\n送信は行いません。' % e, error=True)
         return 1
     main_ls = _find_ls(orig_dir, PROG_MAIN)
-    send.append(main_ls)       # サブプログラムを先に、メインを最後に送る
+
+    # 4) 保存先へコピー：補正済み HaR/HaL と kenma をそのまま、補正前は「補正前」フォルダへ
+    before_dir = os.path.join(save_dir, '補正前')
+    os.makedirs(before_dir, exist_ok=True)
+    send = []
+    for name in PROGS_FIX:
+        dst = os.path.join(save_dir, os.path.basename(fixed[name]))
+        shutil.copyfile(fixed[name], dst)
+        shutil.copyfile(_find_ls(orig_dir, name), os.path.join(before_dir, os.path.basename(fixed[name])))
+        send.append(dst)
+    dst = os.path.join(save_dir, os.path.basename(main_ls))
+    shutil.copyfile(main_ls, dst)
+    send.append(dst)           # サブプログラムを先に、メインを最後に送る
 
     robot = progs[PROG_MAIN].getLink(ITEM_TYPE_ROBOT)
 
-    # 4) 補正後の動きを RoboDK で再生
-    preview_note = ''
+    # 5) 補正後の動きのプレビュー（再生はボタンで）
+    pv = None
+    preview_note = ('［▶ RoboDK で再生する］で、補正後の動き（プログラム「%s」）を RoboDK で再生できます。\n'
+                    '動きを確認してから送信してください。\n\n' % PREVIEW_PROG)
     try:
         pv = build_preview(RDK, K, tf, robot, fixed, main_ls)
-        pv.RunProgram()
-        preview_note = ('RoboDK で「%s」（補正後の動き）を再生しています。\n'
-                        'もう一度見るときはツリーの %s をダブルクリックしてください。\n'
-                        '動きを確認してから、このダイアログで送信を決めてください。\n\n' % (PREVIEW_PROG, PREVIEW_PROG))
     except Exception as e:
         preview_note = '（補正後の動きのプレビューを作れませんでした：%s）\n\n' % e
 
-    # 5) 確認して送信
+    def play():
+        if pv is None:
+            raise RuntimeError('プレビューがありません')
+        pv.RunProgram()
+
+    # 6) 確認して送信
     ip, _port, remote_path, user, password = robot.ConnectionParams()
     msg = (preview_note + '\n\n'.join(lines) +
-           '\n\n送信するファイル: %s\n送信先: ロボット %s の %s\n保存先: %s\n\n'
-           'UFRAME の X・Y・Z・W・R と包丁位置がいつもどおりか確認してください。\n送信しますか？'
-           % (', '.join(os.path.basename(p) for p in send), ip, remote_path or '(既定)', os.path.join(OUT_ROOT, stamp)))
+           '\n\n保存先: %s（同名のファイルは上書き。補正前の HaR/HaL は「補正前」フォルダ）\n'
+           '送信するファイル: %s\n送信先: ロボット %s の %s\n\n'
+           'UFRAME の X・Y・Z・W・R と包丁位置がいつもどおりか確認してください。'
+           % (save_dir, ', '.join(os.path.basename(p) for p in send), ip, remote_path or '(既定)'))
     print(msg)
-    if not _ask_yes_no('傾き補正して送信', msg):
-        _show('傾き補正して送信', '送信しませんでした。\n出力した LS は次のフォルダにあります：\n%s' % os.path.join(OUT_ROOT, stamp))
+    if not _confirm_dialog(msg, play):
+        _show('傾き補正して送信', '送信しませんでした。\nLS は次のフォルダに保存してあります：\n%s' % save_dir)
         return 0
     try:
         _ftp_send(ip, remote_path, user, password, send)
@@ -291,7 +372,7 @@ def main():
               'FTP 送信に失敗しました：\n%s\n\nティーチペンダントで HaR / HaL / kenma を選択中なら、'
               '別のプログラムを選んでから再実行してください。' % e, error=True)
         return 1
-    done = '送信しました（%s）。\n保存先: %s' % (', '.join(os.path.basename(p) for p in send), os.path.join(OUT_ROOT, stamp))
+    done = '送信しました（%s）。\n保存先: %s' % (', '.join(os.path.basename(p) for p in send), save_dir)
     print(done)
     RDK.ShowMessage(done.replace('\n', '<br>'), False)
     return 0
