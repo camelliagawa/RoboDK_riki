@@ -147,7 +147,8 @@ def main():
     fix_dir = os.path.join(OUT_ROOT, stamp, 'tilt_fixed')
     os.makedirs(orig_dir, exist_ok=True)
     for name in PROGS_FIX + (PROG_MAIN,):
-        progs[name].MakeProgram(orig_dir + os.sep, RUNMODE_MAKE_ROBOTPROG)
+        # 区切りは「/」で渡す（末尾が「\」だとポストプロセッサの生成コードが壊れる：2026-12-11 の不具合）
+        progs[name].MakeProgram(orig_dir.replace('\\', '/') + '/', RUNMODE_MAKE_ROBOTPROG)
         if not _find_ls(orig_dir, name):
             _show('傾き補正して送信', '%s.LS を出力できませんでした（%s）。' % (name, orig_dir), error=True)
             return 1
