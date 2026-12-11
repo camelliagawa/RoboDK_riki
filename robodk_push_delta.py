@@ -20,6 +20,16 @@
   ・ツールを複製せず両面が同じツールのままだと、片面の δ がもう片面に逆向きに効く（プロジェクトのツールが違えば止める）
   ・プロジェクトのオフセット transl は触らない（transl とこの δ は足し算で効く）
   ・BLADE_LEN_MM は研磨ルートCSVの刃長（Y列の最大−最小）。包丁を変えたら見直す
+
+そり量（包丁の厚み方向の曲がり）:
+  ・ダイアログの「そり量」に、いま研ぐ包丁の切先の曲がり [mm] を入れる。＋＝HaL 側へ曲がっている
+    （HaR 面を下にして平らな台に置くと切先が浮く向き）。曲がりの無い包丁は 0。
+  ・入力するアゴ/切先 δ は「曲がりの無い包丁でのつもりの押し込み」。マクロが切先にだけ
+    HaL は −そり量、HaR は ＋そり量 を足してツールに書き込む（HaL では切先が元から砥石へ
+    そり量だけ近く、HaR では遠いため）。曲がりはアゴ 0 → 切先 そり量 の直線で近似する。
+  ・そり量はステーションのパラメータ（PUSH_DELTA_SORI_MM）に保存され、次回の初期値になる。
+  ・例：2026-12-09 のレシピ（切先が HaL 側へ約2mm曲がった包丁）は、そり量 2 のとき
+    右 アゴ 0.85 / 切先 0.40、左 アゴ −1.25 / 切先 4.10 と入力すれば同じツール位置になる。
 """
 
 import math
@@ -34,6 +44,8 @@ BASE_Y  = -1.600              # δ=0 のときの「立体を移動」Y [mm]（2
 BASE_RZ = -90.494             # δ=0 のときの「立体を移動」Rz [deg]
 BLADE_LEN_MM = 179.8          # 刃長 [mm]（研磨ルートCSVの Y 範囲。アゴ=0 → 切先）
 DELTA_WARN_MM = 3.0           # これを超える δ は確認を出す
+SORI_PARAM = 'PUSH_DELTA_SORI_MM'   # そり量を保存するステーションパラメータ名
+SORI_WARN_MM = 5.0            # これを超えるそり量は確認を出す
 # ============================================================================
 
 # 面ごとの「深く」の向き（ツールX方向の符号）。
@@ -60,6 +72,21 @@ def delta_to_geom(side, heel, tip, w_deg, base_y=BASE_Y, base_rz=BASE_RZ, length
     # Rz は −90° 付近の解を選ぶ（cos(Rz)=c, sin(Rz)<0）
     rz = -math.degrees(math.acos(c))
     return x_heel, rz
+
+
+def sori_tip_adjust(side, sori):
+    """そり量 sori [mm]（＋＝切先が HaL 側へ曲がる）に対する、面 side の切先 δ の補正量 [mm]。"""
+    return -sori if side == 'L' else sori
+
+
+def apply_sori(side, heel, tip, sori):
+    """入力 δ（曲がりの無い包丁でのつもり）→ ツールに書き込む δ。アゴは変えない。"""
+    return heel, tip + sori_tip_adjust(side, sori)
+
+
+def remove_sori(side, heel, tip, sori):
+    """apply_sori の逆（ツールの δ → 入力 δ。ダイアログの初期値用）。"""
+    return heel, tip - sori_tip_adjust(side, sori)
 
 
 def geom_to_delta(side, y, rz_deg, w_deg, base_y=BASE_Y, base_rz=BASE_RZ, length=BLADE_LEN_MM):
@@ -104,12 +131,13 @@ def _pose_rows(pose):
     return [[pose[i, j] for j in range(4)] for i in range(4)]
 
 
-def ask_deltas(init):
-    """各面のアゴ/切先 δ を入力するダイアログ。init={'R':(h,t),'L':(h,t)}。キャンセルで None。"""
+def ask_deltas(init, sori=0.0):
+    """各面のアゴ/切先 δ とそり量を入力するダイアログ。init={'R':(h,t),'L':(h,t)}。キャンセルで None。
+    戻り値は {'R':(h,t), 'L':(h,t), 'sori':mm, 'update':bool}。"""
     try:
         import tkinter as tk
     except ImportError:
-        return _ask_console(init)
+        return _ask_console(init, sori)
     res = {}
     root = tk.Tk()
     root.title('押し込み δ（＋＝深く, mm）')
@@ -125,28 +153,34 @@ def ask_deltas(init):
             e.insert(0, '%.2f' % init[side][j])
             e.grid(row=2 + i, column=1 + j, padx=4, pady=2)
             ents[side, j] = e
+    tk.Label(root, text='そり量 [mm]').grid(row=4, column=0, padx=8, sticky='w')
+    e_sori = tk.Entry(root, width=8, justify='right')
+    e_sori.insert(0, '%.2f' % sori)
+    e_sori.grid(row=4, column=1, padx=4, pady=2)
+    tk.Label(root, text='＋＝切先が HaL 側へ曲がる（0＝曲がり無し）').grid(row=4, column=2, padx=4, sticky='w')
     upd = tk.BooleanVar(value=True)
     tk.Checkbutton(root, text='プロジェクトを更新（パス再計算）', variable=upd).grid(
-        row=4, column=0, columnspan=3, pady=4)
+        row=5, column=0, columnspan=3, pady=4)
 
     def ok():
         try:
             for side in ('R', 'L'):
                 res[side] = (float(ents[side, 0].get()), float(ents[side, 1].get()))
+            res['sori'] = float(e_sori.get())
         except ValueError:
-            tk.Label(root, text='数値を入力してください', fg='red').grid(row=6, column=0, columnspan=3)
+            tk.Label(root, text='数値を入力してください', fg='red').grid(row=7, column=0, columnspan=3)
             res.clear()
             return
         res['update'] = upd.get()
         root.destroy()
 
-    tk.Button(root, text='OK', width=10, command=ok).grid(row=5, column=1, pady=8)
-    tk.Button(root, text='キャンセル', width=10, command=root.destroy).grid(row=5, column=2, pady=8)
+    tk.Button(root, text='OK', width=10, command=ok).grid(row=6, column=1, pady=8)
+    tk.Button(root, text='キャンセル', width=10, command=root.destroy).grid(row=6, column=2, pady=8)
     root.mainloop()
     return res or None
 
 
-def _ask_console(init):
+def _ask_console(init, sori=0.0):
     res = {}
     for side, label in (('R', '右面 HaR'), ('L', '左面 HaL')):
         vals = []
@@ -154,6 +188,8 @@ def _ask_console(init):
             s = input('%s %s δ [mm] (現在 %.2f): ' % (label, name, init[side][j])).strip()
             vals.append(float(s) if s else init[side][j])
         res[side] = tuple(vals)
+    s = input('そり量 [mm]（＋＝切先が HaL 側へ曲がる, 現在 %.2f）: ' % sori).strip()
+    res['sori'] = float(s) if s else sori
     res['update'] = True
     return res
 
@@ -168,6 +204,22 @@ def _confirm(msg):
         return ok
     except ImportError:
         return input(msg + ' [y/N]: ').strip().lower() == 'y'
+
+
+def _get_sori(RDK):
+    """ステーションに保存したそり量 [mm]。無ければ 0。"""
+    try:
+        v = RDK.getParam(SORI_PARAM)
+        return float(v) if v not in (None, '') else 0.0
+    except Exception:
+        return 0.0
+
+
+def _set_sori(RDK, sori):
+    try:
+        RDK.setParam(SORI_PARAM, '%.3f' % sori)
+    except Exception:
+        print('そり量をステーションに保存できませんでした（次回の初期値は 0 になります）')
 
 
 def main():
@@ -190,26 +242,34 @@ def main():
         except Exception:
             pass   # 古い API で取得できない場合は確認を省略
 
+    sori0 = _get_sori(RDK)
     cur = {s: rows_to_fanuc(_pose_rows(tools[s].GeometryPose())) for s in ('R', 'L')}
-    init = {s: tuple(round(v, 3) + 0.0 for v in geom_to_delta(s, cur[s][1], cur[s][5], cur[s][3]))
+    init = {s: tuple(round(v, 3) + 0.0 for v in
+                     remove_sori(s, *geom_to_delta(s, cur[s][1], cur[s][5], cur[s][3]), sori=sori0))
             for s in ('R', 'L')}
-    ans = ask_deltas(init)
+    ans = ask_deltas(init, sori0)
     if not ans:
         return 0
-    big = [v for s in ('R', 'L') for v in ans[s] if abs(v) > DELTA_WARN_MM]
-    if big and not _confirm('δ が %.1f mm を超えています。続けますか？' % DELTA_WARN_MM):
+    sori = ans['sori']
+    cmd = {s: apply_sori(s, ans[s][0], ans[s][1], sori) for s in ('R', 'L')}
+    big = [v for s in ('R', 'L') for v in ans[s] + cmd[s] if abs(v) > DELTA_WARN_MM]
+    if big and not _confirm('δ（そり補正後を含む）が %.1f mm を超えています。続けますか？' % DELTA_WARN_MM):
+        return 0
+    if abs(sori) > SORI_WARN_MM and not _confirm('そり量が %.1f mm を超えています。続けますか？' % SORI_WARN_MM):
         return 0
 
     lines = []
     for side in ('R', 'L'):
         x, y0, z, w, p, r0 = cur[side]
         heel, tip = ans[side]
-        y, rz = delta_to_geom(side, heel, tip, w)
+        y, rz = delta_to_geom(side, cmd[side][0], cmd[side][1], w)
         tools[side].setGeometryPose(Mat(fanuc_to_rows(x, y, z, w, p, rz)))
-        lines.append('%s: アゴ %+.2f / 切先 %+.2f mm → Y %.3f / Rz %.3f' % (
-            TOOL_R if side == 'R' else TOOL_L, heel, tip, y, rz))
+        lines.append('%s: アゴ %+.2f / 切先 %+.2f mm（そり補正後の切先 %+.2f）→ Y %.3f / Rz %.3f' % (
+            TOOL_R if side == 'R' else TOOL_L, heel, tip, cmd[side][1], y, rz))
         if ans['update'] and projs[side].Valid():
             projs[side].Update()
+    _set_sori(RDK, sori)
+    lines.insert(0, 'そり量 %+.2f mm（＋＝切先が HaL 側）' % sori)
     msg = '\n'.join(lines) + '\n\nLS を出力したら、転送前に包丁位置を確認してください。'
     print(msg)
     RDK.ShowMessage(msg.replace('\n', '<br>'))
