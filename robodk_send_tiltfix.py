@@ -36,12 +36,10 @@ import sys
 PROG_MAIN = 'kenma'                 # メインプログラム名
 PROGS_FIX = ('HaR', 'HaL')          # 傾き補正をかけるプログラム名（＝曲線追従プロジェクト名）
 OFFSET_DEG = {'HaR': 0.0, 'HaL': 0.0}   # 面ごとにわざと残す傾き [deg]（P と同じ向き）。通常 0
-PARAM_WHEEL = 'LS_TILT_WHEEL_DEG2'  # 砥石の幅方向の調整角を覚えておくパラメータ
-# 調整角を各面の P 相当に換算する符号。実測で「P＋ は両面とも当たりが包丁の切先側へ寄る」。
-# 右面と左面では包丁の向きが砥石に対して逆なので、砥石の同じカドから離すには符号を逆にする。
-# 調整角＋ ＝ 右面は包丁のアゴ側へ、左面は包丁の切先側へ当たりを寄せる
-# （＝右面で刃先側のカド／左面でアゴ側のカドに当たる、いまの片当たりを減らす向き）。
-WHEEL_SIGN = {'HaR': -1.0, 'HaL': +1.0}
+PARAM_ADJ = 'LS_TILT_ADJ_%s'         # 面ごとの調整角（P 相当）を覚えておくパラメータ
+# 調整角は各面の P と同じ向きの角度 [deg]。モデル上平行（0）でも砥石のカドに当たるときに使う。
+# 実測（2026-12-11）: 左面 +0.8 で砥石全体に当たった。右面 −0.8 では刃先側のカドへの片当たりが強まった
+# → 右面も ＋ 側が正しい向きと見られる。
 OUT_ROOT = os.path.join(os.path.expanduser('~'), 'Documents', 'RoboDK_tiltfix')
 PARAM_REPO = 'LS_TILT_FIX_DIR'      # RoboDK_riki フォルダを覚えておくステーションパラメータ
 PARAM_SAVE = 'LS_TILT_FIX_SAVE_DIR'  # 前回の LS 保存先（次回の初期位置）
@@ -242,33 +240,36 @@ def _ask_folder(RDK):
     return os.path.normpath(d)
 
 
-def _ask_wheel_deg(RDK):
-    """砥石の幅方向の調整角 [deg]。右面は −、左面は ＋ の P として効く（WHEEL_SIGN）。キャンセルで None。"""
-    init = 0.0
-    try:
-        v = RDK.getParam(PARAM_WHEEL)
-        if v not in (None, ''):
-            init = float(v)
-    except Exception:
-        pass
+def _ask_adjust(RDK):
+    """面ごとの調整角 [deg]（P 相当）を聞く。{'HaR': r, 'HaL': l}、キャンセルで None。"""
     from tkinter import simpledialog
-    root = _tk()
-    v = simpledialog.askfloat(
-        '砥石の幅方向の調整',
-        '砥石の幅方向の調整角 [°]（砥石の同じカドに当たるときに使います）\n'
-        '・0 ＝ RoboDK のモデルどおりに平行\n'
-        '・＋ ＝ 右面は包丁のアゴ側へ、左面は包丁の切先側へ当たりを寄せる\n'
-        '  （右面で刃先側のカド／左面でアゴ側のカドに当たるときは ＋）\n'
-        '・まず 0.5〜1.0 程度から。前回の値が入っています',
-        parent=root, initialvalue=init, minvalue=-5.0, maxvalue=5.0)
-    root.destroy()
-    if v is None:
-        return None
-    try:
-        RDK.setParam(PARAM_WHEEL, '%.3f' % v)
-    except Exception:
-        pass
-    return v
+    out = {}
+    for name, face in (('HaR', '右面 HaR'), ('HaL', '左面 HaL')):
+        init = 0.0
+        try:
+            v = RDK.getParam(PARAM_ADJ % name)
+            if v not in (None, ''):
+                init = float(v)
+        except Exception:
+            pass
+        root = _tk()
+        v = simpledialog.askfloat(
+            '砥石の幅方向の調整（%s）' % face,
+            '%s の調整角 [°]（P と同じ向き）\n'
+            '・0 ＝ RoboDK のモデルどおりに平行\n'
+            '・砥石の片方のカドに当たるときに使います\n'
+            '・＋/− どちらで良くなるかは実測で決める（1回 0.5〜1.0 程度ずつ）\n'
+            '・前回の値が入っています' % face,
+            parent=root, initialvalue=init, minvalue=-5.0, maxvalue=5.0)
+        root.destroy()
+        if v is None:
+            return None
+        try:
+            RDK.setParam(PARAM_ADJ % name, '%.3f' % v)
+        except Exception:
+            pass
+        out[name] = v
+    return out
 
 
 def _confirm_dialog(msg, on_play):
@@ -328,8 +329,8 @@ def main():
     save_dir = _ask_folder(RDK)
     if not save_dir:
         return 0
-    wheel = _ask_wheel_deg(RDK)
-    if wheel is None:
+    adj = _ask_adjust(RDK)
+    if adj is None:
         return 0
 
     # 1) 曲線追従プロジェクトを更新
@@ -355,7 +356,7 @@ def main():
     fixed = {}
     try:
         for name in PROGS_FIX:
-            r = tf.fix_file(_find_ls(orig_dir, name), fix_dir, OFFSET_DEG.get(name, 0.0) + WHEEL_SIGN[name] * wheel)
+            r = tf.fix_file(_find_ls(orig_dir, name), fix_dir, OFFSET_DEG.get(name, 0.0) + adj[name])
             lines.append(tf.summary(r))
             fixed[name] = r['path']
     except Exception as e:
@@ -394,7 +395,7 @@ def main():
 
     # 6) 確認して送信
     ip, _port, remote_path, user, password = robot.ConnectionParams()
-    msg = (preview_note + '砥石の幅方向の調整角: %+.2f°（右面 P 相当 %+.2f° / 左面 %+.2f°）\n\n' % (wheel, WHEEL_SIGN['HaR'] * wheel, WHEEL_SIGN['HaL'] * wheel) + '\n\n'.join(lines) +
+    msg = (preview_note + '調整角（P 相当）: 右面 HaR %+.2f° / 左面 HaL %+.2f°\n\n' % (adj['HaR'], adj['HaL']) + '\n\n'.join(lines) +
            '\n\n保存先: %s（同名のファイルは上書き。補正前の HaR/HaL は「補正前」フォルダ）\n'
            '送信するファイル: %s\n送信先: ロボット %s の %s\n\n'
            'UFRAME の X・Y・Z・W・R と包丁位置がいつもどおりか確認してください。'
