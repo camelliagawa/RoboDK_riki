@@ -131,6 +131,19 @@ def _pose_rows(pose):
     return [[pose[i, j] for j in range(4)] for i in range(4)]
 
 
+# ダイアログに出す入力時の注意
+INPUT_NOTES = (
+    '【入力時の注意】\n'
+    '・δ（アゴ/切先）は「曲がりの無い包丁」のつもりの押し込み量。＋＝深く [mm]\n'
+    '・そり量は、いま研ぐ包丁の切先の曲がり [mm]。HaR 面を下にして平らな台に置き、\n'
+    '  切先が浮く量を測る（浮く＝＋＝HaL 側へ曲がっている）。曲がり無しは 0\n'
+    '・そり量の分は切先にだけ自動で足す：HaL は −そり量、HaR は ＋そり量（アゴは変えない）\n'
+    '・包丁を替えたら、そり量を測り直して入れ直す（前回の値が初期値に残っている）\n'
+    '・一度に動かすのは 0.5〜1mm 程度まで。大きく変えるときは力の上限を付けて記録する\n'
+    '・OK のあと LS を出力し、転送前に LS 逆算で包丁位置を確認する（引継書 §0.3）'
+)
+
+
 def ask_deltas(init, sori=0.0):
     """各面のアゴ/切先 δ とそり量を入力するダイアログ。init={'R':(h,t),'L':(h,t)}。キャンセルで None。
     戻り値は {'R':(h,t), 'L':(h,t), 'sori':mm, 'update':bool}。"""
@@ -158,9 +171,30 @@ def ask_deltas(init, sori=0.0):
     e_sori.insert(0, '%.2f' % sori)
     e_sori.grid(row=4, column=1, padx=4, pady=2)
     tk.Label(root, text='＋＝切先が HaL 側へ曲がる（0＝曲がり無し）').grid(row=4, column=2, padx=4, sticky='w')
+
+    # 書き込まれる切先 δ（そり補正後）をその場で表示する
+    preview = tk.Label(root, text='', fg='#0050A0')
+    preview.grid(row=5, column=0, columnspan=3, padx=8, pady=(4, 0), sticky='w')
+
+    def refresh(_event=None):
+        try:
+            sv = float(e_sori.get())
+            r_tip = apply_sori('R', 0.0, float(ents['R', 1].get()), sv)[1]
+            l_tip = apply_sori('L', 0.0, float(ents['L', 1].get()), sv)[1]
+            preview.config(text='→ ツールに書き込む切先 δ：右 HaR %+.2f ／ 左 HaL %+.2f mm（アゴは入力のまま）'
+                                % (r_tip, l_tip), fg='#0050A0')
+        except ValueError:
+            preview.config(text='→ 数値を入力してください', fg='red')
+
+    for e in list(ents.values()) + [e_sori]:
+        e.bind('<KeyRelease>', refresh)
+    refresh()
+
+    tk.Label(root, text=INPUT_NOTES, justify='left', anchor='w', fg='#333333',
+             relief='groove', padx=8, pady=6).grid(row=6, column=0, columnspan=3, padx=8, pady=6, sticky='we')
     upd = tk.BooleanVar(value=True)
     tk.Checkbutton(root, text='プロジェクトを更新（パス再計算）', variable=upd).grid(
-        row=5, column=0, columnspan=3, pady=4)
+        row=7, column=0, columnspan=3, pady=4)
 
     def ok():
         try:
@@ -168,19 +202,20 @@ def ask_deltas(init, sori=0.0):
                 res[side] = (float(ents[side, 0].get()), float(ents[side, 1].get()))
             res['sori'] = float(e_sori.get())
         except ValueError:
-            tk.Label(root, text='数値を入力してください', fg='red').grid(row=7, column=0, columnspan=3)
+            tk.Label(root, text='数値を入力してください', fg='red').grid(row=9, column=0, columnspan=3)
             res.clear()
             return
         res['update'] = upd.get()
         root.destroy()
 
-    tk.Button(root, text='OK', width=10, command=ok).grid(row=6, column=1, pady=8)
-    tk.Button(root, text='キャンセル', width=10, command=root.destroy).grid(row=6, column=2, pady=8)
+    tk.Button(root, text='OK', width=10, command=ok).grid(row=8, column=1, pady=8)
+    tk.Button(root, text='キャンセル', width=10, command=root.destroy).grid(row=8, column=2, pady=8)
     root.mainloop()
     return res or None
 
 
 def _ask_console(init, sori=0.0):
+    print(INPUT_NOTES)
     res = {}
     for side, label in (('R', '右面 HaR'), ('L', '左面 HaL')):
         vals = []
