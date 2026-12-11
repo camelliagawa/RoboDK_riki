@@ -179,15 +179,46 @@ def _fmt(old_space, old_num, val):
     return ('%.3f' % val).rjust(width)
 
 
-def fix_file(path, out_dir, offset_deg):
+def _point_stroke(moves, strokes):
+    """各点がどのストロークに属するか（stroke_angles の角度の割り当てと同じ規則）。"""
+    order = [n for (_, n, _, _) in moves]
+    idx_of = {n: k for k, s in enumerate(strokes) for n in s}
+    out, last_k = {}, 0
+    for i, n in enumerate(order):
+        if n in idx_of:
+            last_k = idx_of[n]
+            out[n] = last_k
+        else:
+            nxt = order[i + 1] if i + 1 < len(order) else None
+            out[n] = idx_of[nxt] if nxt in idx_of else last_k
+    return out
+
+
+def heel_push_profile(pts, strokes, push_mm, range_mm):
+    """ストロークごとの追加押し込み [mm]。アゴ端（1本目）で push_mm、刃長方向に range_mm 離れたところで 0（直線）。"""
+    tips = [s[-1] for s in strokes]
+    q0 = tool_point(pts[tips[0]])
+    out = []
+    for n in tips:
+        d = _norm(_sub(tool_point(pts[n]), q0))
+        out.append(push_mm * max(0.0, 1.0 - d / range_mm) if (push_mm and range_mm > 0) else 0.0)
+    return out
+
+
+def fix_file(path, out_dir, offset_deg, heel_push_mm=0.0, heel_range_mm=40.0):
+    """heel_push_mm: アゴ側だけ追加で深くする量 [mm]（＋＝深く）。heel_range_mm の範囲で直線に 0 へ減らす。
+    押し込み方向は UF9 の −Z（2026-12-11、δ を深くした LS の差分で確認）。"""
     text, head, pos, moves, uf, pts = read_ls(path)
     frame_p = uf.get(5, 0.0)
     angle, tilt, per_stroke, strokes = stroke_angles(moves, pts, frame_p)
     angle = {n: a + offset_deg for n, a in angle.items()}
+    push = heel_push_profile(pts, strokes, heel_push_mm, heel_range_mm)
+    kof = _point_stroke(moves, strokes)
+    dz = {n: -push[k] for n, k in kof.items()}
     if max(abs(a) for a in angle.values()) > WARN_DEG:
         raise ValueError('補正角が %.1f° を超えています。LS の内容を確認してください' % WARN_DEG)
 
-    new_pts = {}
+    new_pts, rot_pts = {}, {}
 
     def repl(m):
         n = int(m.group(2))
@@ -196,7 +227,9 @@ def fix_file(path, out_dir, offset_deg):
         g = _ry(math.radians(angle[n]))
         x, y, z, w, p, r = [float(m.group(i)) for i in (4, 7, 10, 13, 16, 19)]
         pn = _mv(g, [x, y, z])
+        pn[2] += dz.get(n, 0.0)
         wn, pn_, rn = mat_to_wpr(_mm(g, wpr_to_mat(w, p, r)))
+        rot_pts[n] = [pn[0], pn[1], pn[2] - dz.get(n, 0.0), wn, pn_, rn]   # 回転だけ（検算用）
         new_pts[n] = [pn[0], pn[1], pn[2], wn, pn_, rn]
         vals = new_pts[n]
         out = [m.group(1)]
@@ -210,10 +243,17 @@ def fix_file(path, out_dir, offset_deg):
     new_pos = POS_RE.sub(repl, pos)
 
     # 検算：刃先点のツール座標（＝押し込み位置）が変わっていないこと、補正後の傾き
+    # 傾きの検算は回転だけの点で行う（追加押し込みは姿勢を変えない平行移動なので、各ストロークの刃線は平行のまま）
+    pts_rot = dict(pts); pts_rot.update(rot_pts)
+    _, tilt2, _, _ = stroke_angles(moves, pts_rot, 0.0)
     pts2 = dict(pts); pts2.update(new_pts)
-    _, tilt2, _, _ = stroke_angles(moves, pts2, 0.0)
     tips = [s[-1] for s in strokes]
-    dq = max(_norm(_sub(tool_point(pts[n]), tool_point(pts2[n]))) for n in tips)
+    # 押し込みのずれ：追加押し込み分を差し引いた残り（回転だけなら 0）
+    dq = 0.0
+    for k, n in enumerate(tips):
+        g = wpr_to_mat(*pts2[n][3:])
+        want = [a + b for a, b in zip(tool_point(pts[n]), _mv(_t(g), [0.0, 0.0, push[k]]))]
+        dq = max(dq, _norm(_sub(want, tool_point(pts2[n]))))
     q_heel, q_tip = tool_point(pts2[tips[0]]), tool_point(pts2[tips[-1]])
     resid = [x - frame_p + offset_deg for x in tilt2]
 
@@ -223,7 +263,8 @@ def fix_file(path, out_dir, offset_deg):
         f.write((head + '/POS' + new_pos).encode('latin-1'))
     return dict(path=out_path, frame_p=frame_p, uf=uf, n=len(strokes), tilt=tilt,
                 angle=[x + offset_deg for x in per_stroke], resid=resid, dq=dq, npts=len(new_pts),
-                q_heel=q_heel, q_tip=q_tip, offset=offset_deg)
+                q_heel=q_heel, q_tip=q_tip, offset=offset_deg, push=push,
+                heel_push=heel_push_mm, heel_range=heel_range_mm)
 
 
 def summary(r):
@@ -238,7 +279,11 @@ def summary(r):
         % (min(r['angle']), max(r['angle']), max(abs(x) for x in r['resid']), r['offset']),
         '  包丁位置（LS 逆算 q のツールX）: アゴ %+.2f / 切先 %+.2f mm（押し込みのずれ %.4f mm）'
         % (r['q_heel'][0], r['q_tip'][0], r['dq']),
-    ])
+    ] + ([
+        '  アゴ側の追加押し込み: アゴ端 %+.2f mm → %.0f mm で 0（%d 本: %s）'
+        % (r['heel_push'], r['heel_range'], sum(1 for x in r['push'] if x > 0),
+           ' / '.join('%.2f' % x for x in r['push'] if x > 0)),
+    ] if r.get('heel_push') else []))
 
 
 def main(argv=None):
@@ -247,6 +292,9 @@ def main(argv=None):
     ap.add_argument('--out', default=None, help='出力フォルダ（既定: 入力と同じフォルダの tilt_fixed）')
     ap.add_argument('--offset-r', type=float, default=0.0, help='右面に残す傾き [deg]（P と同じ向き）')
     ap.add_argument('--offset-l', type=float, default=0.0, help='左面に残す傾き [deg]（P と同じ向き）')
+    ap.add_argument('--heel-push-r', type=float, default=0.0, help='右面 アゴ側の追加押し込み [mm]（＋＝深く）')
+    ap.add_argument('--heel-push-l', type=float, default=0.0, help='左面 アゴ側の追加押し込み [mm]（＋＝深く）')
+    ap.add_argument('--heel-range', type=float, default=40.0, help='追加押し込みを 0 に減らすまでの刃長方向の距離 [mm]')
     a = ap.parse_args(argv)
     ok = True
     for path in a.ls:
@@ -254,7 +302,8 @@ def main(argv=None):
         off = a.offset_l if 'HAL' in name else a.offset_r if 'HAR' in name else 0.0
         out_dir = a.out or os.path.join(os.path.dirname(os.path.abspath(path)), 'tilt_fixed')
         try:
-            r = fix_file(path, out_dir, off)
+            hp = a.heel_push_l if 'HAL' in name else a.heel_push_r if 'HAR' in name else 0.0
+            r = fix_file(path, out_dir, off, hp, a.heel_range)
         except Exception as e:      # noqa: BLE001  1ファイルの失敗で他を止めない
             print('[NG] %s : %s' % (path, e))
             ok = False

@@ -240,36 +240,80 @@ def _ask_folder(RDK):
     return os.path.normpath(d)
 
 
+ADJ_FIELDS = (   # (キー, ラベル, 既定値, 最小, 最大)
+    ('ang_HaR', '右面 HaR  調整角 [°]（P 相当）', 0.0, -5.0, 5.0),
+    ('ang_HaL', '左面 HaL  調整角 [°]（P 相当）', 0.0, -5.0, 5.0),
+    ('push_HaR', '右面 HaR  アゴ側の追加押し込み [mm]（＋＝深く）', 0.0, -1.0, 1.0),
+    ('push_HaL', '左面 HaL  アゴ側の追加押し込み [mm]（＋＝深く）', 0.0, -1.0, 1.0),
+    ('push_range', 'アゴ側の追加押し込みを 0 に戻すまでの距離 [mm]', 40.0, 5.0, 150.0),
+)
+PARAM_ADJ2 = 'LS_TILT_%s'     # 上の各値を覚えておくパラメータ
+
+
 def _ask_adjust(RDK):
-    """面ごとの調整角 [deg]（P 相当）を聞く。{'HaR': r, 'HaL': l}、キャンセルで None。"""
-    from tkinter import simpledialog
-    out = {}
-    for name, face in (('HaR', '右面 HaR'), ('HaL', '左面 HaL')):
-        init = 0.0
+    """調整角と、アゴ側の追加押し込みを1つの画面で聞く。dict、キャンセルで None。"""
+    import tkinter as tk
+    init = {}
+    for key, _, dflt, _, _ in ADJ_FIELDS:
+        v = None
         try:
-            v = RDK.getParam(PARAM_ADJ % name)
-            if v not in (None, ''):
-                init = float(v)
+            v = RDK.getParam(PARAM_ADJ2 % key)
+            if v in (None, '') and key.startswith('ang_'):
+                v = RDK.getParam(PARAM_ADJ % key[4:])      # 旧パラメータ名から引き継ぐ
         except Exception:
             pass
-        root = _tk()
-        v = simpledialog.askfloat(
-            '砥石の幅方向の調整（%s）' % face,
-            '%s の調整角 [°]（P と同じ向き）\n'
-            '・0 ＝ RoboDK のモデルどおりに平行\n'
-            '・砥石の片方のカドに当たるときに使います\n'
-            '・＋/− どちらで良くなるかは実測で決める（1回 0.5〜1.0 程度ずつ）\n'
-            '・前回の値が入っています' % face,
-            parent=root, initialvalue=init, minvalue=-5.0, maxvalue=5.0)
+        try:
+            init[key] = float(v) if v not in (None, '') else dflt
+        except (TypeError, ValueError):
+            init[key] = dflt
+
+    root = tk.Tk()
+    root.title('補正の設定')
+    root.attributes('-topmost', True)
+    ents, res = {}, {}
+    for i, (key, label, _, _, _) in enumerate(ADJ_FIELDS):
+        tk.Label(root, text=label, anchor='w').grid(row=i, column=0, sticky='w', padx=8, pady=3)
+        e = tk.Entry(root, width=10, justify='right')
+        e.insert(0, '%.2f' % init[key])
+        e.grid(row=i, column=1, padx=8, pady=3)
+        ents[key] = e
+    note = ('・調整角: 砥石の片方のカドに当たるときに使う（1回 0.5〜1.0° ずつ）\n'
+            '・アゴ側の追加押し込み: アゴ端で入力値、そこから「距離」離れたところで 0 になるよう\n'
+            '  最初の数ストロークだけ深くする（姿勢は変えない）。δ と違い中央・切先は変わらない\n'
+            '・前回の値が入っています')
+    tk.Label(root, text=note, justify='left', fg='#555').grid(row=len(ADJ_FIELDS), column=0, columnspan=2,
+                                                              sticky='w', padx=8, pady=6)
+    msg = tk.Label(root, text='', fg='red')
+    msg.grid(row=len(ADJ_FIELDS) + 1, column=0, columnspan=2)
+
+    def ok():
+        vals = {}
+        for key, label, _, lo, hi in ADJ_FIELDS:
+            try:
+                v = float(ents[key].get())
+            except ValueError:
+                msg.config(text='数値を入れてください: ' + label)
+                return
+            if not lo <= v <= hi:
+                msg.config(text='%s は %g〜%g の範囲で' % (label, lo, hi))
+                return
+            vals[key] = v
+        res.update(vals)
         root.destroy()
-        if v is None:
-            return None
+
+    bf = tk.Frame(root)
+    bf.grid(row=len(ADJ_FIELDS) + 2, column=0, columnspan=2, pady=8)
+    tk.Button(bf, text='OK', width=12, command=ok).pack(side='left', padx=10)
+    tk.Button(bf, text='キャンセル', width=12, command=root.destroy).pack(side='left', padx=10)
+    root.mainloop()
+    if not res:
+        return None
+    for key, v in res.items():
         try:
-            RDK.setParam(PARAM_ADJ % name, '%.3f' % v)
+            RDK.setParam(PARAM_ADJ2 % key, '%.3f' % v)
         except Exception:
             pass
-        out[name] = v
-    return out
+    return res
 
 
 def _confirm_dialog(msg, on_play):
@@ -356,7 +400,8 @@ def main():
     fixed = {}
     try:
         for name in PROGS_FIX:
-            r = tf.fix_file(_find_ls(orig_dir, name), fix_dir, OFFSET_DEG.get(name, 0.0) + adj[name])
+            r = tf.fix_file(_find_ls(orig_dir, name), fix_dir, OFFSET_DEG.get(name, 0.0) + adj['ang_' + name],
+                            adj['push_' + name], adj['push_range'])
             lines.append(tf.summary(r))
             fixed[name] = r['path']
     except Exception as e:
@@ -395,7 +440,8 @@ def main():
 
     # 6) 確認して送信
     ip, _port, remote_path, user, password = robot.ConnectionParams()
-    msg = (preview_note + '調整角（P 相当）: 右面 HaR %+.2f° / 左面 HaL %+.2f°\n\n' % (adj['HaR'], adj['HaL']) + '\n\n'.join(lines) +
+    msg = (preview_note + '調整角（P 相当）: 右面 HaR %+.2f° / 左面 HaL %+.2f°\n' % (adj['ang_HaR'], adj['ang_HaL']) +
+           'アゴ側の追加押し込み: 右面 %+.2f / 左面 %+.2f mm（%.0f mm で 0）\n\n' % (adj['push_HaR'], adj['push_HaL'], adj['push_range']) + '\n\n'.join(lines) +
            '\n\n保存先: %s（同名のファイルは上書き。補正前の HaR/HaL は「補正前」フォルダ）\n'
            '送信するファイル: %s\n送信先: ロボット %s の %s\n\n'
            'UFRAME の X・Y・Z・W・R と包丁位置がいつもどおりか確認してください。'
