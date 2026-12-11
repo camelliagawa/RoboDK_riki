@@ -360,6 +360,10 @@ def main():
     except Exception as e:
         _show('傾き補正して送信', str(e), error=True)
         return 1
+    if not hasattr(tf, 'heel_push_profile'):
+        _show('傾き補正して送信', '読み込んだ ls_tilt_fix.py が古い版です（アゴ側の追加押し込みに未対応）。\n'
+              '新しい ls_tilt_fix.py に置き換えてください:\n' + str(getattr(tf, '__file__', '')), error=True)
+        return 1
 
     progs = {}
     for name in PROGS_FIX + (PROG_MAIN,):
