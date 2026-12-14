@@ -27,7 +27,7 @@ import argparse
 
 # 実行中のコードの版。機能を変えたら日付.通番を上げる。起動時に端末・ウィンドウ
 # タイトル・操作パネルに表示され、「いま最新版で動いているか」を判別できるようにする。
-APP_VERSION = '2026-12-11.2'
+APP_VERSION = '2026-12-14.1'
 
 # 研磨の順番。kenma は HaR→HaL なので 'RL'（前半=右）。左先に変えたら 'LR'（--order でも指定可）。
 # 以前は「生の重力|F|が高いブロック=右」で判定していたが、零点を取る姿勢(kenma P[1])で
@@ -1168,7 +1168,7 @@ def add_control_panel(fig, ax1, ax2, lines, leg, save_base=None, save_dpi=120):
     # =====================================================================
     card(0.160, 0.228)
     head(L + 0.006, 0.213, 'Save image')
-    save_status = fig.text(R - 0.006, 0.213, 'Force / Moment -> PNG',
+    save_status = fig.text(R - 0.006, 0.213, 'current view -> PNG',
                            fontsize=8, color=SUB_C, ha='right', va='center')
 
     def save_cb(which):
@@ -1176,10 +1176,11 @@ def add_control_panel(fig, ax1, ax2, lines, leg, save_base=None, save_dpi=120):
             if not save_base:
                 save_status.set_text('no save path (open a CSV first)')
                 save_status.set_color('#b00020'); fig.canvas.draw_idle(); return
-            ax = ax1 if which == 'f' else ax2
-            suffix = 'force' if which == 'f' else 'moment'
+            # 'b' = 力＋モーメント両方（今の画面と同じ状態で <CSV名>.png に保存）
+            axes = {'f': [ax1], 'm': [ax2], 'b': [ax1, ax2]}[which]
+            suffix = {'f': '_force', 'm': '_moment', 'b': ''}[which]
             try:
-                out = save_axes_region(fig, [ax], save_base + '_' + suffix + '.png', save_dpi)
+                out = save_axes_region(fig, axes, save_base + suffix + '.png', save_dpi)
                 print('保存:', out)
                 save_status.set_text('saved: ' + os.path.basename(out))
                 save_status.set_color('#1a7f37')
@@ -1188,7 +1189,8 @@ def add_control_panel(fig, ax1, ax2, lines, leg, save_base=None, save_dpi=120):
                 save_status.set_color('#b00020')
             fig.canvas.draw_idle()
         return f
-    button_row(0.168, 0.030, [('Force', 'f'), ('Moment', 'm')], save_cb, hover='#bfe3bf')
+    button_row(0.168, 0.030, [('Force', 'f'), ('Moment', 'm'), ('Both', 'b')], save_cb,
+               hover='#bfe3bf')
 
     # =====================================================================
     #  6b) L/R summary（左右サマリ。端末と同じ数値を画面でも表示。--sides のとき）
@@ -1336,13 +1338,25 @@ def render_csv(fig, path, style, contact, baseline_on=False, with_panel=True, ai
             pass
     fig._panel_widgets = []
     make_figure(d, s, title, contact=contact, style=style, fig=fig, split=split)
+    # 起動時と同じく、パネルを付ける前に全体PNGを保存し直す（ドロップ後も
+    # <CSV名>.png が起動時の古いグラフのまま残らないように）。タイトルは入れない。
+    save_base = os.path.splitext(path)[0] + ('_baselined' if applied else '')
+    try:
+        ax1 = fig._fml['ax1']
+        _tv = ax1.title.get_visible()
+        ax1.title.set_visible(False)
+        fig.savefig(save_base + '.png', dpi=style['dpi'])
+        ax1.title.set_visible(_tv)
+        print('グラフを保存 :', save_base + '.png')
+    except Exception as e:
+        print('（グラフPNGの保存に失敗:', e, '）')
     fig._plotstate = dict(csv=path, style=style, contact=contact, air=air,
                           baseline_on=applied, with_panel=with_panel,
                           cut_spec=cuts, cuts=cut_list)
     if with_panel:
         fml = fig._fml
         add_control_panel(fig, fml['ax1'], fml['ax2'], fml['lines'], fml['leg'],
-                          save_base=os.path.splitext(path)[0], save_dpi=style['dpi'])
+                          save_base=save_base, save_dpi=style['dpi'])
     try:
         fig.canvas.manager.set_window_title(
             'plot_force_log %s  -  %s' % (APP_VERSION, os.path.basename(path)))
