@@ -27,7 +27,7 @@ import argparse
 
 # 実行中のコードの版。機能を変えたら日付.通番を上げる。起動時に端末・ウィンドウ
 # タイトル・操作パネルに表示され、「いま最新版で動いているか」を判別できるようにする。
-APP_VERSION = '2026-12-11.2'
+APP_VERSION = '2026-12-14.1'
 
 # 研磨の順番。kenma は HaR→HaL なので 'RL'（前半=右）。左先に変えたら 'LR'（--order でも指定可）。
 # 以前は「生の重力|F|が高いブロック=右」で判定していたが、零点を取る姿勢(kenma P[1])で
@@ -906,7 +906,7 @@ def add_control_panel(fig, ax1, ax2, lines, leg, save_base=None, save_dpi=120):
         fig.canvas.draw_idle()
     b_auto.on_clicked(on_auto); keep.append(b_auto)
 
-    note(L + 0.006, 0.677, 'X = cut data (axis fixed) · F/M = axis range · wheel = +/-step (Shift x0.1)')
+    note(L + 0.006, 0.677, 'X = cut data + axis · F/M = axis range · wheel = +/-step (Shift x0.1)')
     note(0.757, 0.661, 'min', ha='center'); note(0.857, 0.661, 'max', ha='center')
 
     def _autoscale_axis(ax_target, axis):
@@ -1002,7 +1002,8 @@ def add_control_panel(fig, ax1, ax2, lines, leg, save_base=None, save_dpi=120):
     keep.append(_Conn(fig.canvas.mpl_connect('scroll_event', on_range_scroll)))
 
     # --- X row = cut data: points outside [min, max] are removed from the
-    #   lines, while the axis range stays fixed (only the waveform disappears).
+    #   lines, and the time axis is set to [min, max] too (no blank margin on
+    #   screen or in saved PNGs).
     #   Wheel over a box steps it by 1 s (Shift = 0.1 s); number + Enter also
     #   works; 'auto' restores all data. The title / terminal L/R summary use the
     #   startup values; to update those numbers too, rerun e.g.
@@ -1031,9 +1032,17 @@ def add_control_panel(fig, ax1, ax2, lines, leg, save_base=None, save_dpi=120):
             keep_xy = [(x, y) for x, y in zip(ox, oy)
                        if (lo is None or x >= lo) and (hi is None or x <= hi)]
             ln.set_data([p[0] for p in keep_xy], [p[1] for p in keep_xy])
-        # 軸の範囲は動かさない（波形だけ消す）。範囲を合わせ直すなら Auto all / auto
+        # 横軸もカット範囲に合わせる（画面にも保存画像にも範囲外の余白を残さない）。
+        # 縦軸(F/M)は動かさない。上下段は sharex なので ax1 だけ設定すれば両方そろう。
         for ax in (ax1, ax2):
-            ax.set_xlim(ax.get_xlim()); ax.set_ylim(ax.get_ylim())
+            ax.set_ylim(ax.get_ylim())
+        t0, t1 = _data_trange()
+        x_lo = lo if lo is not None else t0
+        x_hi = hi if hi is not None else t1
+        if lo is None and hi is None:
+            ax1.relim(); ax1.autoscale(enable=True, axis='x')   # 全データ -> 既定の余白付き
+        elif x_lo < x_hi:
+            ax1.set_xlim(x_lo, x_hi)
         fig.canvas.draw_idle()
 
     def _data_trange():
@@ -1057,7 +1066,7 @@ def add_control_panel(fig, ax1, ax2, lines, leg, save_base=None, save_dpi=120):
             return
         (tb_trim_min if is_min else tb_trim_max).set_val('%.1f' % v)   # -> apply_trim
 
-    # X 行 = データのカット（軸は固定）。欄には今の表示データの始め/終わりの時刻が出る。
+    # X 行 = データのカット（横軸もその範囲に合わせる）。欄には今の表示データの始め/終わりの時刻が出る。
     #   ホイールで 1 s ずつ（Shift で 0.1 s）、または数値 + Enter。auto で全データに戻す。
     def _full_texts():
         t0, t1 = _data_trange()
