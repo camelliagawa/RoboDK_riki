@@ -1,0 +1,13 @@
+{
+  "name": "no06",
+  "positions": ["050mm", "100mm", "150mm"],
+  "sets": [
+    {"label": "研磨前", "dir": "D:/kodera/R8研究/断面測定データ/261211_no06_0回目研磨（研磨前）", "prefix": "no06", "color": "#2563eb", "style": "--"},
+    {"label": "1回研磨", "dir": "D:/kodera/R8研究/断面測定データ/261211_no06_1回目研磨", "prefix": "no06", "color": "#dc2626"},
+    {"label": "2回研磨", "dir": "D:/kodera/R8研究/断面測定データ/261214_no06_2回目研磨", "prefix": "no06", "color": "#9333ea"},
+    {"label": "3回研磨", "dir": "D:/kodera/R8研究/断面測定データ/261214_no06_3回目研磨", "prefix": "no06", "color": "#ea580c"},
+    {"label": "4回研磨", "dir": "D:/kodera/R8研究/断面測定データ/261214_no06_4回目研磨", "prefix": "no06", "color": "#0891b2"},
+    {"label": "5回研磨", "dir": "D:/kodera/R8研究/断面測定データ/261216_no06_5回目研磨", "prefix": "no06", "color": "#ca8a04"},
+    {"label": "手研磨（基準）", "dir": "C:/Users/metal2022/OneDrive/ドキュメント/RoboDK/R08小寺/[粗さ測定データ]/261126_デュアルバイアス校正後、測定/手研磨", "prefix": "te", "reference": true, "color": "#16a34a"}
+  ]
+}
